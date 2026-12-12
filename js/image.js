@@ -354,6 +354,12 @@ export function detectRegions({ gray, width: w, height: h }) {
   const mid = Array.from(colInk.slice(Math.floor(w * 0.1), Math.ceil(w * 0.9))).sort((m, n) => m - n);
   const median = mid[Math.floor(mid.length / 2)] || 1;
   if (sm[split] > median * 0.12) return null;
+  // Schnitt in die Mitte der Lücke legen, nicht an ihren dunkelsten Punkt
+  const valley = sm[split] * 2 + 2;
+  let va = split, vb = split;
+  while (va > xa && sm[va - 1] <= valley) va--;
+  while (vb < xb && sm[vb + 1] <= valley) vb++;
+  split = Math.round((va + vb) / 2);
   let leftInk = 0;
   for (let x = 0; x < split; x++) leftInk += colInk[x];
   if (leftInk < total * 0.12 || leftInk > total * 0.88) return null;
@@ -408,4 +414,55 @@ export function detectRegions({ gray, width: w, height: h }) {
     if (rz - ra > 8 && hasInk(split, w, ra, rz, rb)) rects.push({ left: split, top: ra, width: w - split, height: rz - ra });
   }
   return rects.length ? rects : null;
+}
+
+// ---------- Aufteilen in Streifen für parallele Erkennung ----------
+// Schneidet eine einspaltige Seite an Leerzeilen in n waagrechte Streifen.
+// cont = true: der Streifen setzt einen Absatz fort (Schnitt zwischen zwei Zeilen, nicht zwischen Absätzen).
+export function splitStrips({ gray, width: w, height: h }, n = 2) {
+  if (n < 2) return null;
+  const blank = new Uint8Array(h);
+  // Nur den inneren Bereich betrachten: Ränder (Buchschnitt, Nachbarseite) stören sonst
+  const xa = Math.floor(w * 0.08), xb = Math.ceil(w * 0.92);
+  const lim = Math.max(2, (xb - xa) * 0.002);
+  for (let y = 0; y < h; y++) {
+    let ink = 0;
+    const row = y * w;
+    for (let x = xa; x < xb; x++) if (gray[row + x] < 128) ink++;
+    blank[y] = ink <= lim ? 1 : 0;
+  }
+  // Leerräume zwischen Textzeilen sammeln
+  const runs = [];
+  let s = -1;
+  for (let y = 0; y <= h; y++) {
+    const b = y < h && blank[y];
+    if (b && s < 0) s = y;
+    if (!b && s >= 0) { if (s > 0 && y < h) runs.push([s, y]); s = -1; }
+  }
+  if (runs.length < 4) return null;
+  const lens = runs.map(([a, b]) => b - a).sort((a, b) => a - b);
+  const lineGap = lens[Math.floor(lens.length / 2)];
+  const cuts = [];
+  for (let k = 1; k < n; k++) {
+    const target = (h * k) / n;
+    const near = runs.filter(([a, b]) => Math.abs((a + b) / 2 - target) < h * 0.12);
+    if (!near.length) return null;
+    // Absatzlücken bevorzugen, sonst die Zeilenlücke, die dem Ziel am nächsten liegt
+    near.sort((r1, r2) => (r2[1] - r2[0]) - (r1[1] - r1[0]) || Math.abs((r1[0] + r1[1]) / 2 - target) - Math.abs((r2[0] + r2[1]) / 2 - target));
+    let pick = near[0];
+    const para = pick[1] - pick[0] >= lineGap * 1.6;
+    if (!para) {
+      near.sort((r1, r2) => Math.abs((r1[0] + r1[1]) / 2 - target) - Math.abs((r2[0] + r2[1]) / 2 - target));
+      pick = near[0];
+    }
+    cuts.push({ y: Math.round((pick[0] + pick[1]) / 2), cont: !para });
+  }
+  const rects = [];
+  let top = 0;
+  for (let i = 0; i <= cuts.length; i++) {
+    const bottom = i < cuts.length ? cuts[i].y : h;
+    rects.push({ left: 0, top, width: w, height: bottom - top, cont: i > 0 ? cuts[i - 1].cont : false });
+    top = bottom;
+  }
+  return rects;
 }

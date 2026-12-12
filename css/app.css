@@ -162,3 +162,5 @@ mark.hit { background: var(--hit); }
 .sheet-item:nth-last-child(2) { border-radius: 0 0 14px 14px; }
 .sheet-item.danger { color: var(--danger); }
 .sheet-item.cancel { margin-top: 8px; border-radius: 14px; font-weight: 600; }
+.gaps { background: var(--card); border-radius: var(--radius); padding: 12px 16px; margin-top: 14px; font-size: 15px; }
+.warn { color: var(--danger); }

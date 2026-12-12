@@ -1,12 +1,13 @@
 // Warteschlange für die Texterkennung. Läuft im Hintergrund, eine Seite nach der anderen.
+// Jede Seite wird in Abschnitte (Streifen oder Spalten) zerlegt, die parallel erkannt werden.
 import * as db from './db.js';
-import { modernize } from './modernize.js';
+import { modernize, extractPageNumber } from './modernize.js';
 
 const abs = (p) => new URL(p, document.baseURI).href;
+export const WORKERS = 2; // iPhone: zwei Hochleistungskerne
 
-let workerPromise = null;
+let poolPromise = null;
 let running = false;
-let current = null;
 const listeners = new Set();
 
 export function onUpdate(fn) {
@@ -20,34 +21,31 @@ function emit(ev) {
   }
 }
 
-export function currentJob() {
-  return current;
+async function createWorker() {
+  const w = await Tesseract.createWorker('deu_latf', 1 /* nur LSTM */, {
+    workerPath: abs('vendor/tesseract/worker.min.js'),
+    corePath: abs('vendor/tesseract/tesseract-core-simd-lstm.wasm.js'),
+    langPath: abs('vendor/tesseract/lang'),
+    gzip: true,
+    workerBlobURL: false,
+  });
+  await w.setParameters({ tessedit_pageseg_mode: '3' });
+  return w;
 }
 
-function getWorker() {
-  if (!workerPromise) {
-    workerPromise = (async () => {
-      const w = await Tesseract.createWorker('deu_latf', 1 /* nur LSTM */, {
-        workerPath: abs('vendor/tesseract/worker.min.js'),
-        corePath: abs('vendor/tesseract/tesseract-core-simd-lstm.wasm.js'),
-        langPath: abs('vendor/tesseract/lang'),
-        gzip: true,
-        workerBlobURL: false,
-        logger: (m) => {
-          if (current && !current.regions && m.status === 'recognizing text') {
-            current.progress = m.progress;
-            emit({ type: 'progress', pageId: current.pageId, progress: m.progress });
-          }
-        },
-      });
-      await w.setParameters({ tessedit_pageseg_mode: '3' });
-      return w;
-    })().catch((e) => {
-      workerPromise = null;
+function getPool() {
+  if (!poolPromise) {
+    poolPromise = Promise.all(Array.from({ length: WORKERS }, createWorker)).catch((e) => {
+      poolPromise = null;
       throw e;
     });
   }
-  return workerPromise;
+  return poolPromise;
+}
+
+// Beim App-Start schon laden, damit die erste Seite nicht warten muss
+export function warmUp() {
+  getPool().catch((e) => console.warn('Texterkennung konnte nicht geladen werden', e));
 }
 
 export function blocksToOcr(blocks) {
@@ -65,32 +63,97 @@ export function blocksToOcr(blocks) {
   return { paras };
 }
 
-// regions: Rechtecke in Lesereihenfolge (zweispaltige Seiten) oder null für die ganze Seite
-export async function recognizeBlob(blob, regions) {
-  const w = await getWorker();
-  if (!regions || !regions.length) {
-    const { data } = await w.recognize(blob, {}, { blocks: true, text: false });
-    return blocksToOcr(data.blocks);
-  }
-  const bitmap = await createImageBitmap(blob);
-  const canvas = document.createElement('canvas');
-  canvas.width = bitmap.width; canvas.height = bitmap.height;
-  canvas.getContext('2d').drawImage(bitmap, 0, 0);
-  bitmap.close && bitmap.close();
-  const paras = [];
-  try {
-    for (let i = 0; i < regions.length; i++) {
-      const { data } = await w.recognize(canvas, { rectangle: regions[i] }, { blocks: true, text: false });
-      paras.push(...blocksToOcr(data.blocks).paras);
-      if (current) {
-        current.progress = (i + 1) / regions.length;
-        emit({ type: 'progress', pageId: current.pageId, progress: current.progress });
-      }
+// ---------- Planung ----------
+// Jede Seite wird in Aufgaben zerlegt (ganze Seite, Streifen oder Spalten). Alle Rechenkerne holen
+// sich laufend die nächste Aufgabe – ist eine Seite nicht teilbar, wird parallel die nächste Seite erkannt.
+const jobs = new Map();   // pageId -> { page, canvas, results, remaining, t0 }
+const tasks = [];         // { pageId, idx, rect, cont }
+let feeding = null;
+
+async function feed() {
+  if (feeding) return feeding;
+  feeding = (async () => {
+    while (tasks.length < WORKERS) {
+      const queued = (await db.pagesByStatus('queued')).filter((p) => !jobs.has(p.id));
+      const page = queued[0];
+      if (!page) break;
+      const job = { page, results: [], remaining: 0, t0: performance.now(), canvas: null };
+      jobs.set(page.id, job);
+      page.status = 'processing';
+      await db.savePage(page);
+      const bitmap = await createImageBitmap(page.image);
+      job.canvas = document.createElement('canvas');
+      job.canvas.width = bitmap.width; job.canvas.height = bitmap.height;
+      job.canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      if (bitmap.close) bitmap.close();
+      const regions = page.regions && page.regions.length ? page.regions : [null];
+      job.remaining = regions.length;
+      job.total = regions.length;
+      regions.forEach((r, idx) => {
+        const { cont, ...rect } = r || {};
+        tasks.push({ pageId: page.id, idx, rect: r ? rect : null, cont: !!cont });
+      });
+      emit({ type: 'start', pageId: page.id, bookId: page.bookId });
     }
-  } finally {
-    canvas.width = 0; canvas.height = 0;
+  })().finally(() => { feeding = null; });
+  return feeding;
+}
+
+async function finish(job, error) {
+  const page = job.page;
+  if (job.canvas) { job.canvas.width = 0; job.canvas.height = 0; }
+  jobs.delete(page.id);
+  if (error) {
+    console.error(error);
+    page.status = 'error';
+    page.error = String(error && error.message || error);
+  } else {
+    const { number, ocr } = extractPageNumber({ paras: job.results.flat() });
+    const settings = JSON.parse(localStorage.getItem('settings') || '{}');
+    const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false });
+    Object.assign(page, { ocr, text, uncertain, edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
+    if (number != null && !page.label) page.label = String(number);
+    delete page.image; // Foto wird nach der Erkennung nicht mehr gebraucht
+    delete page.error;
   }
-  return { paras, columns: true };
+  await db.savePage(page);
+  await db.touchBook(page.bookId);
+  emit({ type: 'done', pageId: page.id, bookId: page.bookId, status: page.status });
+}
+
+async function workerLoop(w) {
+  for (;;) {
+    if (tasks.length < WORKERS) await feed();
+    const task = tasks.shift();
+    if (!task) return;
+    const job = jobs.get(task.pageId);
+    if (!job || job.failed) continue;
+    try {
+      // Bereich selbst ausschneiden (die rectangle-Option von Tesseract.js liefert falsche Ergebnisse)
+      let img = job.canvas;
+      if (task.rect) {
+        const { left, top, width, height } = task.rect;
+        const pad = 24; // weißer Rand verbessert die Erkennung am Ausschnittrand
+        img = document.createElement('canvas');
+        img.width = width + 2 * pad; img.height = height + 2 * pad;
+        const ctx = img.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, img.width, img.height);
+        ctx.drawImage(job.canvas, left, top, width, height, pad, pad, width, height);
+      }
+      const { data } = await w.recognize(img, {}, { blocks: true, text: false });
+      if (img !== job.canvas) { img.width = 0; img.height = 0; }
+      const paras = blocksToOcr(data.blocks).paras;
+      if (task.cont && paras.length) paras[0].cont = true;
+      job.results[task.idx] = paras;
+      job.remaining--;
+      emit({ type: 'progress', pageId: task.pageId, progress: 1 - job.remaining / job.total });
+      if (job.remaining === 0) await finish(job);
+    } catch (e) {
+      job.failed = true;
+      await finish(job, e);
+    }
+  }
 }
 
 // Beim Start: unterbrochene Seiten wieder einreihen
@@ -99,47 +162,35 @@ export async function resume() {
     p.status = 'queued';
     await db.savePage(p);
   }
-  kick();
+  if ((await db.pagesByStatus('queued')).length) kick(); else warmUp();
 }
 
 export async function kick() {
   if (running) return;
   running = true;
+  let failed = false;
   try {
-    for (;;) {
-      const [page] = await db.pagesByStatus('queued');
-      if (!page) break;
-      current = { pageId: page.id, bookId: page.bookId, progress: 0, regions: !!(page.regions && page.regions.length) };
-      page.status = 'processing';
-      await db.savePage(page);
-      emit({ type: 'start', pageId: page.id, bookId: page.bookId });
-      try {
-        const ocr = await recognizeBlob(page.image, page.regions);
-        const settings = JSON.parse(localStorage.getItem('settings') || '{}');
-        const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false });
-        page.ocr = ocr;
-        page.text = text;
-        page.uncertain = uncertain;
-        page.edited = false;
-        page.status = 'done';
-        delete page.image; // Foto wird nach der Erkennung nicht mehr gebraucht
-        delete page.error;
-      } catch (e) {
-        console.error(e);
-        page.status = 'error';
-        page.error = String(e && e.message || e);
-      }
-      await db.savePage(page);
-      await db.touchBook(page.bookId);
-      emit({ type: 'done', pageId: page.id, bookId: page.bookId, status: page.status });
+    const pool = await getPool();
+    await Promise.all(pool.map(workerLoop));
+  } catch (e) {
+    console.error(e);
+    failed = true;
+    // Engine konnte nicht starten: wartende Seiten als Fehler markieren
+    for (const p of await db.pagesByStatus('processing')) {
+      jobs.delete(p.id);
+      p.status = 'error'; p.error = String(e && e.message || e);
+      await db.savePage(p);
+      emit({ type: 'done', pageId: p.id, bookId: p.bookId, status: p.status });
     }
   } finally {
-    current = null;
     running = false;
     emit({ type: 'idle' });
+    // Falls während des Abschlusses neue Seiten dazukamen
+    if (!failed && (await db.pagesByStatus('queued')).length) kick();
   }
 }
 
-export async function queueLength() {
-  return (await db.pagesByStatus('queued')).length + (current ? 1 : 0);
+export function progressOf(pageId) {
+  const job = jobs.get(pageId);
+  return job ? 1 - job.remaining / (job.total || 1) : null;
 }

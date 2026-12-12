@@ -48,6 +48,20 @@ export function modernize(ocr, { flow = true } = {}) {
     }
     if (!lines.length) continue;
 
+    // Fortsetzung eines Absatzes aus dem vorigen Streifen
+    if (para.cont && paras.length) {
+      const prevPara = paras[paras.length - 1];
+      if (!flow) { prevPara.push(...lines); continue; }
+      const prevLine = prevPara[prevPara.length - 1];
+      for (const l of lines) {
+        const words = l.slice();
+        const prev = prevLine[prevLine.length - 1];
+        if (prev && words[0] && endsWithBreak(prev) && /^\p{Ll}/u.test(words[0].t)) { joinWords(prev, words[0]); words.shift(); }
+        prevLine.push(...words);
+      }
+      continue;
+    }
+
     if (!flow) { paras.push(lines); continue; }
 
     // Zeilen zu einem Absatz zusammenfügen, Silbentrennung auflösen
@@ -94,4 +108,39 @@ export function modernize(ocr, { flow = true } = {}) {
     });
   });
   return { text, uncertain };
+}
+
+// ---------- Seitenzahl ----------
+// Sucht eine alleinstehende Zahl in der ersten oder letzten Zeile der Seite (z. B. „125“ oder „— 12 —“).
+// Gibt die Zahl zurück und das Erkennungsergebnis ohne diese Zeile.
+const DIGITLIKE = { ')': '1', 'j': '1', 'J': '1', 'l': '1', 'I': '1', 'i': '1', '|': '1', 'O': '0', 'o': '0', 'S': '5', 'B': '8' };
+
+function asNumber(token) {
+  const t = token.replace(/^[-–—.,:;*'"„“”(\[]+|[-–—.,:;*'"„“”\]]+$/g, '');
+  if (!t || t.length > 4 || !/\d/.test(t)) return null;
+  const mapped = [...t].map((c) => (/\d/.test(c) ? c : DIGITLIKE[c] || 'x')).join('');
+  if (!/^\d+$/.test(mapped)) return null;
+  const n = Number(mapped);
+  return n > 0 && n < 3000 ? n : null;
+}
+
+export function extractPageNumber(ocr) {
+  const paras = (ocr.paras || []).map((p) => ({ ...p, lines: p.lines.slice() }));
+  const candidates = [];
+  if (paras.length) {
+    candidates.push({ pi: 0, li: 0 });
+    const lp = paras.length - 1;
+    candidates.push({ pi: lp, li: paras[lp].lines.length - 1 });
+  }
+  for (const { pi, li } of candidates) {
+    const line = paras[pi] && paras[pi].lines[li];
+    if (!line) continue;
+    const words = line.words.map((w) => w[0]).filter((t) => t && /[\p{L}\d]/u.test(t));
+    if (words.length !== 1) continue;
+    const n = asNumber(words[0]);
+    if (n == null) continue;
+    paras[pi].lines.splice(li, 1);
+    return { number: n, ocr: { ...ocr, paras: paras.filter((p) => p.lines.length) } };
+  }
+  return { number: null, ocr };
 }

@@ -2,11 +2,11 @@ import * as db from './db.js';
 import * as ocr from './ocr.js';
 import { modernize } from './modernize.js';
 import {
-  loadImage, rotateCanvas, detectCorners, warpPage, preprocess, detectRegions,
+  loadImage, rotateCanvas, detectCorners, warpPage, preprocess, detectRegions, splitStrips,
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -85,7 +85,43 @@ function pickFiles({ camera = false, multiple = false } = {}) {
 }
 
 function pageName(p) {
-  return p.label ? `Seite ${p.label}` : `Seite ${p.order}`;
+  return p.label ? `Seite ${p.label}` : `Ohne Seitenzahl (Scan ${p.order})`;
+}
+
+// Sortierung nach gedruckter Seitenzahl. Seiten ohne Zahl folgen der Seite, die davor gescannt wurde.
+function sortPages(pages) {
+  const byScan = [...pages].sort((a, b) => a.order - b.order);
+  const key = new Map();
+  let last = 0;
+  byScan.forEach((p, i) => {
+    const n = /^\d+$/.test(p.label || '') ? Number(p.label) : NaN;
+    if (!Number.isNaN(n)) { last = n; key.set(p.id, n); } else key.set(p.id, last + 0.001 * (i + 1));
+  });
+  return [...pages].sort((a, b) => key.get(a.id) - key.get(b.id) || a.order - b.order);
+}
+
+// Fehlende und doppelte Seitenzahlen
+function pageGaps(pages) {
+  const nums = pages.map((p) => (/^\d+$/.test(p.label || '') ? Number(p.label) : null)).filter((n) => n != null);
+  if (nums.length < 2) return { missing: [], dupes: [] };
+  const seen = new Map();
+  for (const n of nums) seen.set(n, (seen.get(n) || 0) + 1);
+  const min = Math.min(...nums), max = Math.max(...nums);
+  const missing = [];
+  for (let n = min; n <= max; n++) if (!seen.has(n)) missing.push(n);
+  const dupes = [...seen].filter(([, c]) => c > 1).map(([n]) => n);
+  return { missing, dupes, min, max };
+}
+
+function ranges(nums) {
+  const out = [];
+  for (let i = 0; i < nums.length; i++) {
+    let j = i;
+    while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++;
+    out.push(i === j ? `${nums[i]}` : `${nums[i]}–${nums[j]}`);
+    i = j;
+  }
+  return out.join(', ');
 }
 
 function snippet(text, n = 90) {
@@ -224,16 +260,23 @@ async function viewBook(id) {
         <button class="btn" data-action="library">🖼 Aus Fotos</button>
       </div>
       <div class="search-inline"><input type="search" placeholder="In diesem Buch suchen" data-role="filter"></div>
+      <div data-role="gaps"></div>
       <ul class="list pages" data-role="pages"></ul>`,
   });
 
   const $pages = main.querySelector('[data-role="pages"]');
   const $filter = main.querySelector('[data-role="filter"]');
+  const $gaps = main.querySelector('[data-role="gaps"]');
   let pages = [];
 
   async function render() {
-    pages = await db.listPages(id);
-    const job = ocr.currentJob();
+    pages = sortPages(await db.listPages(id));
+    const g = pageGaps(pages);
+    $gaps.innerHTML = g.min != null ? `<div class="gaps">
+        <b>Seiten ${g.min}–${g.max}</b> · ${pages.length} gescannt
+        ${g.missing.length ? `<br>Es fehlen noch: ${esc(ranges(g.missing))}` : '<br>Keine Lücken ✓'}
+        ${g.dupes.length ? `<br><span class="warn">Doppelt: ${esc(ranges(g.dupes))}</span>` : ''}
+      </div>` : '';
     const q = norm($filter.value.trim());
     const shown = q ? pages.filter((p) => norm(p.text).includes(q)) : pages;
     if (!pages.length) {
@@ -242,7 +285,7 @@ async function viewBook(id) {
     }
     $pages.innerHTML = shown.map((p) => `
       <li data-page="${p.id}"><a href="#/page/${p.id}${q ? `?q=${encodeURIComponent($filter.value.trim())}` : ''}">
-        <span class="li-title">${esc(pageName(p))} ${statusBadge(p, job && job.pageId === p.id ? job.progress : null)}</span>
+        <span class="li-title">${esc(pageName(p))} ${statusBadge(p, ocr.progressOf(p.id))}</span>
         <span class="li-sub">${p.status === 'done' ? esc(snippet(p.text)) || '<i>kein Text erkannt</i>' : p.status === 'error' ? esc(p.error || '') : '&nbsp;'}</span>
       </a></li>`).join('') || '<li class="empty">Keine Treffer.</li>';
   }
@@ -293,7 +336,7 @@ async function viewBook(id) {
       }
       return;
     }
-    const text = await bookText(book, await db.listPages(id));
+    const text = await bookText(book, sortPages(await db.listPages(id)));
     if (choice === 'copy') {
       await navigator.clipboard.writeText(text);
       toast('Text kopiert');
@@ -454,7 +497,7 @@ async function viewCrop() {
       await new Promise((r) => setTimeout(r, 30));
       const warped = warpPage(source, corners);
       const bin = preprocess(warped);
-      const regions = detectRegions(bin);
+      const regions = detectRegions(bin) || splitStrips(bin, ocr.WORKERS);
       const c = grayToCanvas(bin);
       const blob = await canvasToBlob(c, 'image/png');
       releaseCanvas(c);
@@ -511,7 +554,7 @@ async function viewPage(id, params) {
   const page = await db.getPage(id);
   if (!page) { location.hash = '#/scanner'; return; }
   const book = await db.getBook(page.bookId);
-  const pages = await db.listPages(page.bookId);
+  const pages = sortPages(await db.listPages(page.bookId));
   const idx = pages.findIndex((p) => p.id === id);
   const prev = pages[idx - 1], next = pages[idx + 1];
   const query = params.get('q') || '';
@@ -534,8 +577,7 @@ async function viewPage(id, params) {
 
   function renderRead() {
     if (page.status === 'queued' || page.status === 'processing') {
-      const job = ocr.currentJob();
-      const pr = job && job.pageId === id ? Math.round(job.progress * 100) : 0;
+      const pr = Math.round((ocr.progressOf(id) || 0) * 100);
       $body.innerHTML = `<div class="center"><div class="spinner"></div><p>${page.status === 'queued' ? 'Wartet auf die Texterkennung …' : `Text wird erkannt … ${pr} %`}</p></div>`;
       return;
     }
@@ -600,9 +642,7 @@ async function viewPage(id, params) {
 
   $app.querySelector('[data-action="menu"]').onclick = async () => {
     const items = [
-      { label: 'Seitenzahl festlegen', value: 'label' },
-      { label: 'Nach vorne verschieben', value: 'up' },
-      { label: 'Nach hinten verschieben', value: 'down' },
+      { label: 'Seitenzahl ändern', value: 'label' },
     ];
     if (page.ocr) items.push({ label: page.edited ? 'Änderungen verwerfen (neu umwandeln)' : 'Neu umwandeln', value: 'redo' });
     items.push({ label: 'Text kopieren', value: 'copy' });
@@ -610,15 +650,8 @@ async function viewPage(id, params) {
     const c = await sheet(pageName(page), items);
     if (!c) return;
     if (c === 'label') {
-      const l = prompt('Seitenzahl laut Buch (leer = fortlaufend):', page.label || '');
+      const l = prompt('Seitenzahl laut Buch (wird normalerweise automatisch erkannt):', page.label || '');
       if (l !== null) { page.label = l.trim(); await db.savePage(page); route(); }
-    } else if (c === 'up' || c === 'down') {
-      const other = c === 'up' ? prev : next;
-      if (!other) return;
-      [page.order, other.order] = [other.order, page.order];
-      await db.savePage(page); await db.savePage(other);
-      toast('Verschoben');
-      route();
     } else if (c === 'redo') {
       if (page.edited && !confirm('Deine Änderungen an dieser Seite gehen verloren. Fortfahren?')) return;
       const r = modernize(page.ocr, { flow: settings.flow });
@@ -688,6 +721,8 @@ async function viewSettings() {
     usage = `${(e.usage / 1048576).toFixed(1)} MB belegt`;
   }
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
+  const timed = (await db.allPages()).filter((p) => p.ms).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 10);
+  const avg = timed.length ? (timed.reduce((s, p) => s + p.ms, 0) / timed.length / 1000).toFixed(1).replace('.', ',') : null;
   const main = layout({
     title: 'Einstellungen',
     back: '#/',
@@ -700,6 +735,8 @@ async function viewSettings() {
       <label class="toggle"><input type="checkbox" data-set="pageMarkers" ${settings.pageMarkers ? 'checked' : ''}>
         <span>Seitenangaben beim Export einfügen</span></label>
       <button class="btn block" data-action="reapply">Alle unbearbeiteten Seiten neu umwandeln</button>
+
+      ${avg ? `<p class="muted">Erkennungsdauer: Ø ${avg} s pro Seite (letzte ${timed.length} Seiten)</p>` : ''}
 
       <h2>Datensicherung</h2>
       <p class="muted">Deine Texte liegen nur auf diesem iPhone. Erstelle ab und zu eine Sicherung (z. B. in iCloud Drive).</p>
