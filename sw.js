@@ -1,6 +1,6 @@
 // Service Worker: macht die App offline nutzbar.
 // Bei jeder Änderung an der App VERSION erhöhen, damit das iPhone die neue Version lädt.
-const VERSION = 'v1.2.1';
+const VERSION = 'v1.3.0';
 const CACHE = `werkzeugkasten-${VERSION}`;
 const FILES = [
   './',

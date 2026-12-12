@@ -9,15 +9,17 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.2.1';
+export const APP_VERSION = '1.3.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Einstellungen ----------
-const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false },
+const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, textSize: 18 },
   JSON.parse(localStorage.getItem('settings') || '{}'));
-function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); }
+function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); applyTextSize(); }
+function applyTextSize() { document.documentElement.style.setProperty('--text-size', `${settings.textSize}px`); }
+applyTextSize();
 
 // ---------- Hilfsfunktionen ----------
 let cleanup = [];
@@ -70,6 +72,36 @@ function sheet(title, items) {
   });
 }
 
+// Eigener Dialog mit klar beschrifteten Knöpfen (statt „OK/Abbrechen“ der Systemdialoge)
+// Ergebnis: Wert des gewählten Knopfs (bei Eingabefeld: { value, text }) oder null.
+function ask({ title, message = '', input = null, buttons = [{ label: 'OK', value: true, primary: true }] }) {
+  return new Promise((resolve) => {
+    const el = document.createElement('div');
+    el.className = 'dialog-wrap';
+    el.innerHTML = `<form class="dialog" novalidate>
+      ${title ? `<h3>${esc(title)}</h3>` : ''}
+      ${message ? `<p>${esc(message)}</p>` : ''}
+      ${input ? `<input class="dialog-input" value="${esc(input.value || '')}" placeholder="${esc(input.placeholder || '')}"
+        ${input.numeric ? 'inputmode="numeric" pattern="[0-9]*"' : ''} enterkeyhint="done" autocomplete="off">` : ''}
+      <div class="dialog-buttons ${buttons.length > 2 ? 'stacked' : ''}">
+        ${buttons.map((b, i) => `<button type="${b.primary ? 'submit' : 'button'}" data-i="${i}" class="btn ${b.primary ? 'primary' : ''} ${b.danger ? 'danger' : ''}">${esc(b.label)}</button>`).join('')}
+      </div></form>`;
+    const form = el.querySelector('form');
+    const field = el.querySelector('.dialog-input');
+    const done = (b) => {
+      el.remove();
+      if (!b || b.value == null) return resolve(null);
+      resolve(field ? { value: b.value, text: field.value.trim() } : b.value);
+    };
+    form.onsubmit = (e) => { e.preventDefault(); done(buttons.find((b) => b.primary)); };
+    el.querySelectorAll('button[type="button"]').forEach((btn) => { btn.onclick = () => done(buttons[Number(btn.dataset.i)]); });
+    el.addEventListener('click', (e) => { if (e.target === el) done(null); });
+    document.body.appendChild(el);
+    if (field) { field.focus(); field.select(); }
+  });
+}
+const CANCEL = { label: 'Abbrechen', value: null };
+
 function pickFiles({ camera = false, multiple = false } = {}) {
   return new Promise((resolve) => {
     const input = document.createElement('input');
@@ -82,13 +114,15 @@ function pickFiles({ camera = false, multiple = false } = {}) {
       resolve([...input.files]);
       input.remove();
     });
+    input.addEventListener('cancel', () => { resolve([]); input.remove(); });
     document.body.appendChild(input);
     input.click();
   });
 }
 
 function pageName(p) {
-  return p.label ? `Seite ${p.label}` : `Ohne Seitenzahl (Scan ${p.order})`;
+  if (p.label) return `Seite ${p.label}`;
+  return p.status === 'done' ? `Ohne Seitenzahl (Scan ${p.order})` : `Neue Seite (Scan ${p.order})`;
 }
 
 // Sortierung nach gedruckter Seitenzahl. Seiten ohne Zahl folgen der Seite, die davor gescannt wurde.
@@ -211,9 +245,9 @@ function highlight(text, { uncertain = [], query = '' } = {}) {
   let html = '';
   if (settings.markUncertain && uncertain.length && Array.isArray(uncertain[0])) {
     let pos = 0;
-    for (const [a, b] of uncertain) {
+    for (const [i, [a, b]] of uncertain.entries()) {
       if (a < pos || b > text.length) continue;
-      html += esc(text.slice(pos, a)) + `<mark class="unsure">${esc(text.slice(a, b))}</mark>`;
+      html += esc(text.slice(pos, a)) + `<mark class="unsure" data-u="${i}">${esc(text.slice(a, b))}</mark>`;
       pos = b;
     }
     html += esc(text.slice(pos));
@@ -229,6 +263,8 @@ function highlight(text, { uncertain = [], query = '' } = {}) {
 
 // ---------- Ansichten ----------
 async function viewHome() {
+  const last = localStorage.getItem('lastBook');
+  const lastBook = last ? await db.getBook(last) : null;
   const main = layout({
     title: 'Werkzeugkasten',
     actions: '<a class="bar-btn" href="#/settings" aria-label="Einstellungen">⚙︎</a>',
@@ -240,6 +276,7 @@ async function viewHome() {
       ${ocr.recoveredFromCrash ? `<div class="notice">Die App wurde während der Texterkennung von iOS beendet
         (vermutlich Speichermangel). Zur Sicherheit wird jetzt nur noch ein Rechenkern genutzt – einstellbar unter ⚙︎.
         Unterbrochene Seiten werden automatisch fortgesetzt.</div>` : ''}
+      ${lastBook ? `<a class="btn primary block continue" href="#/book/${lastBook.id}">📖 Weiter mit „${esc(lastBook.title)}“</a>` : ''}
       <div class="tiles">
         <a class="tile" href="#/scanner">
           <span class="tile-icon">📖</span>
@@ -279,9 +316,10 @@ async function viewScanner() {
         : '<p class="empty">Noch keine Bücher. Lege ein Buch an und fotografiere die erste Seite.</p>'}`,
   });
   main.querySelector('[data-action="new-book"]').onclick = async () => {
-    const title = prompt('Titel des Buchs:');
-    if (!title || !title.trim()) return;
-    const b = await db.createBook(title.trim());
+    const r = await ask({ title: 'Neues Buch', message: 'Wie heißt das Buch?', input: { placeholder: 'z. B. Kochbuch der Großmutter' },
+      buttons: [CANCEL, { label: 'Anlegen', value: 'ok', primary: true }] });
+    if (!r || !r.text) return;
+    const b = await db.createBook(r.text);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
     location.hash = `#/book/${b.id}`;
   };
@@ -290,6 +328,7 @@ async function viewScanner() {
 async function viewBook(id) {
   const book = await db.getBook(id);
   if (!book) { location.hash = '#/scanner'; return; }
+  localStorage.setItem('lastBook', id);
   const main = layout({
     title: book.title,
     back: '#/scanner',
@@ -301,6 +340,7 @@ async function viewBook(id) {
       </div>
       <div class="search-inline"><input type="search" placeholder="In diesem Buch suchen" data-role="filter"></div>
       <div data-role="gaps"></div>
+      <p class="queue-status" data-role="queue"></p>
       <ul class="list pages" data-role="pages"></ul>`,
   });
 
@@ -311,6 +351,9 @@ async function viewBook(id) {
 
   async function render() {
     pages = sortPages(await db.listPages(id));
+    const waiting = pages.filter((p) => p.status === 'queued' || p.status === 'processing').length;
+    main.querySelector('[data-role="queue"]').innerHTML = waiting
+      ? `<span class="spinner small"></span> ${waiting} ${waiting === 1 ? 'Seite wird' : 'Seiten werden'} erkannt – du kannst währenddessen weiterscannen.` : '';
     const g = pageGaps(pages);
     $gaps.innerHTML = g.min != null ? `<div class="gaps">
         <b>Seiten ${g.min}–${g.max}</b> · ${pages.length} gescannt
@@ -320,7 +363,12 @@ async function viewBook(id) {
     const q = norm($filter.value.trim());
     const shown = q ? pages.filter((p) => norm(p.text).includes(q)) : pages;
     if (!pages.length) {
-      $pages.innerHTML = '<li class="empty">Noch keine Seiten. Tipp: Buch flach hinlegen, gutes Licht, eine Seite pro Foto.</li>';
+      $pages.innerHTML = `<li class="howto"><b>So geht's</b><ol>
+        <li>Buch flach hinlegen, für gutes Licht sorgen (kein Schatten vom Handy).</li>
+        <li><b>📷 Seite fotografieren</b> – eine Seite pro Foto, möglichst von oben.</li>
+        <li>Ecken prüfen, dann <b>✓ Nächste Seite</b>. Die Kamera öffnet sich sofort wieder.</li>
+        <li>Der Text wird im Hintergrund erkannt. Gelbe Wörter antippen und korrigieren.</li>
+      </ol><small>Du kannst jederzeit aufhören und an einem anderen Tag weitermachen – fehlende Seiten zeigt die App an.</small></li>`;
       return;
     }
     $pages.innerHTML = shown.map((p) => `
@@ -367,12 +415,13 @@ async function viewBook(id) {
       return;
     }
     if (choice === 'rename') {
-      const t = prompt('Neuer Titel:', book.title);
-      if (t && t.trim()) { book.title = t.trim(); await db.saveBook(book); route(); }
+      const r = await ask({ title: 'Buch umbenennen', input: { value: book.title }, buttons: [CANCEL, { label: 'Speichern', value: 'ok', primary: true }] });
+      if (r && r.text) { book.title = r.text; await db.saveBook(book); route(); }
       return;
     }
     if (choice === 'delete') {
-      if (confirm(`„${book.title}“ mit allen Seiten löschen? Das kann nicht rückgängig gemacht werden.`)) {
+      if (await ask({ title: 'Buch löschen?', message: `„${book.title}“ wird mit allen Seiten gelöscht. Das kann nicht rückgängig gemacht werden.`,
+        buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] })) {
         await db.deleteBook(id);
         location.hash = '#/scanner';
       }
@@ -417,7 +466,10 @@ async function viewCrop() {
       </div>
       <div class="btn-row">
         ${total > 1 ? '<button class="btn" data-action="skip">Überspringen</button>' : ''}
-        <button class="btn primary" data-action="ok">Übernehmen</button>
+        ${st.fromCamera && total === 1
+          ? `<button class="btn" data-action="ok">✓ Fertig</button>
+             <button class="btn primary wide" data-action="ok-next">✓ Nächste Seite 📷</button>`
+          : '<button class="btn primary" data-action="ok">Übernehmen</button>'}
       </div>`,
   });
 
@@ -531,42 +583,68 @@ async function viewCrop() {
   const skip = main.querySelector('[data-action="skip"]');
   if (skip) skip.onclick = () => { releaseCanvas(source); nextCrop(); };
 
+  // Seite aufbereiten und in die Warteschlange stellen
+  async function store(warped) {
+    const bin = preprocess(warped);
+    const regions = detectRegions(bin) || splitStrips(bin, ocr.WORKERS);
+    const c = grayToCanvas(bin);
+    const blob = await canvasToBlob(c, 'image/png');
+    releaseCanvas(c);
+    releaseCanvas(source);
+    const order = await db.nextOrder(st.bookId);
+    await db.savePage({
+      id: db.uid(), bookId: st.bookId, order, label: '', status: 'queued',
+      image: blob, regions, text: '', createdAt: Date.now(),
+    });
+    await db.touchBook(st.bookId);
+    st.added++;
+    ocr.kick();
+  }
+
+  // Unscharf? Dann nachfragen. true = trotzdem verwenden
+  async function blurCheck(warped) {
+    if (sharpness(warped) >= SHARPNESS_MIN) return true;
+    const use = await ask({ title: 'Foto unscharf', message: 'Das Foto wirkt unscharf oder verwackelt. Die Texterkennung wird dadurch deutlich schlechter.',
+      buttons: [{ label: 'Trotzdem verwenden', value: true }, { label: 'Neu fotografieren', value: false, primary: true }] });
+    if (!use) {
+      releaseCanvas(source);
+      if (st.fromCamera) { st.retake = true; location.hash = '#/next'; } else nextCrop();
+    }
+    return !!use;
+  }
+
   main.querySelector('[data-action="ok"]').onclick = async () => {
     let stop = busy('Seite wird aufbereitet …');
     try {
       await new Promise((r) => setTimeout(r, 30));
       const warped = warpPage(source, corners);
-      const sharp = sharpness(warped);
-      if (sharp < SHARPNESS_MIN) {
-        stop();
-        if (!confirm('Das Foto wirkt unscharf oder verwackelt – die Texterkennung wird dann deutlich schlechter.\n\nOK = trotzdem verwenden\nAbbrechen = verwerfen und neu fotografieren')) {
-          releaseCanvas(source);
-          if (st.fromCamera) { st.retake = true; location.hash = '#/next'; } else nextCrop();
-          return;
-        }
-        stop = busy('Seite wird aufbereitet …');
-      }
-      const bin = preprocess(warped);
-      const regions = detectRegions(bin) || splitStrips(bin, ocr.WORKERS);
-      const c = grayToCanvas(bin);
-      const blob = await canvasToBlob(c, 'image/png');
-      releaseCanvas(c);
-      releaseCanvas(source);
-      const order = await db.nextOrder(st.bookId);
-      await db.savePage({
-        id: db.uid(), bookId: st.bookId, order, label: '', status: 'queued',
-        image: blob, regions, text: '', createdAt: Date.now(),
-      });
-      await db.touchBook(st.bookId);
-      st.added++;
-      ocr.kick();
+      stop();
+      if (!(await blurCheck(warped))) return;
+      stop = busy('Seite wird aufbereitet …');
+      await store(warped);
     } catch (e) {
-      console.error(e);
+      logError('crop', e);
       toast('Fehler beim Aufbereiten: ' + (e.message || e));
     } finally {
       stop();
     }
-    nextCrop();
+    if (st.fromCamera) { cropState = null; location.hash = `#/book/${st.bookId}`; } else nextCrop();
+  };
+
+  // Speichern und sofort die Kamera für die nächste Seite öffnen.
+  // Die Kamera muss noch im selben Tippen geöffnet werden (Safari), daher erst danach speichern.
+  const okNext = main.querySelector('[data-action="ok-next"]');
+  if (okNext) okNext.onclick = () => {
+    let warped;
+    try { warped = warpPage(source, corners); } catch (e) { logError('crop', e); toast('Fehler beim Aufbereiten'); return; }
+    if (sharpness(warped) < SHARPNESS_MIN) {
+      blurCheck(warped).then(async (use) => { if (use) { await store(warped); location.hash = '#/next'; } });
+      return;
+    }
+    const picked = pickFiles({ camera: true });
+    location.hash = '#/next';
+    store(warped).catch((e) => { logError('crop', e); toast('Fehler beim Speichern: ' + (e.message || e)); });
+    picked.then((files) => { if (files.length) startCrop(st.bookId, files, true); });
   };
 }
 
@@ -643,13 +721,39 @@ async function viewPage(id, params) {
       return;
     }
     $body.innerHTML = `
-      ${settings.markUncertain && page.uncertain && page.uncertain.length && !page.edited ? '<p class="legend"><mark class="unsure">gelb</mark> = unsicher erkannt, bitte prüfen</p>' : ''}
-      <article class="text" data-role="text">${highlight(page.text || '', { uncertain: page.edited ? [] : page.uncertain, query }) || '<i class="muted">Kein Text erkannt.</i>'}</article>
+      ${settings.markUncertain && page.uncertain && page.uncertain.length ? `<p class="legend"><mark class="unsure">${page.uncertain.length} ${page.uncertain.length === 1 ? 'Stelle' : 'Stellen'}</mark> unsicher erkannt – zum Korrigieren antippen.</p>` : ''}
+      <article class="text" data-role="text">${highlight(page.text || '', { uncertain: page.uncertain || [], query }) || '<i class="muted">Kein Text erkannt.</i>'}</article>
       <div class="btn-row sticky-bottom">
         <button class="btn" data-action="share">Teilen</button>
         <button class="btn primary" data-action="edit">Bearbeiten</button>
       </div>`;
     $body.querySelector('[data-action="edit"]').onclick = renderEdit;
+    // Unsicheres Wort antippen -> direkt korrigieren
+    $body.querySelector('[data-role="text"]').onclick = async (e) => {
+      const m = e.target.closest('mark.unsure');
+      if (!m) return;
+      const i = Number(m.dataset.u);
+      const [a, b] = page.uncertain[i];
+      const t = page.text;
+      const before = t.slice(Math.max(0, a - 40), a).replace(/\s+/g, ' ');
+      const after = t.slice(b, b + 40).replace(/\s+/g, ' ');
+      const r = await ask({
+        title: 'Wort korrigieren',
+        message: `…${before}[ ${t.slice(a, b)} ]${after}…`,
+        input: { value: t.slice(a, b) },
+        buttons: [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }],
+      });
+      if (!r) return;
+      const word = r.value === 'keep' ? t.slice(a, b) : r.text;
+      const delta = word.length - (b - a);
+      page.text = t.slice(0, a) + word + t.slice(b);
+      page.uncertain = page.uncertain.filter((_, k) => k !== i).map(([x, y]) => (x >= b ? [x + delta, y + delta] : [x, y]));
+      if (r.value === 'fix') page.edited = true;
+      await db.savePage(page);
+      const y = window.scrollY;
+      renderRead();
+      window.scrollTo(0, y);
+    };
     $body.querySelector('[data-action="share"]').onclick = () =>
       share({ title: `${book ? book.title + ' – ' : ''}${pageName(page)}`, text: page.text || '' });
     if (query) {
@@ -661,6 +765,7 @@ async function viewPage(id, params) {
   function renderEdit() {
     editing = true;
     $body.innerHTML = `
+      ${page.uncertain && page.uncertain.length ? '<p class="legend">Hinweis: Nach dem freien Bearbeiten verschwinden die gelben Markierungen. Einzelne gelbe Wörter kannst du auch direkt im Text antippen.</p>' : ''}
       <textarea class="editor" data-role="editor" spellcheck="true" lang="de">${esc(page.text || '')}</textarea>
       <div class="btn-row sticky-bottom">
         <button class="btn primary block" data-action="done">Fertig</button>
@@ -672,6 +777,7 @@ async function viewPage(id, params) {
       if (ta.value !== page.text) {
         page.text = ta.value;
         page.edited = true;
+        page.uncertain = []; // Positionen stimmen nach freier Bearbeitung nicht mehr
         await db.savePage(page);
       }
     };
@@ -704,10 +810,12 @@ async function viewPage(id, params) {
     const c = await sheet(pageName(page), items);
     if (!c) return;
     if (c === 'label') {
-      const l = prompt('Seitenzahl laut Buch (wird normalerweise automatisch erkannt):', page.label || '');
-      if (l !== null) { page.label = l.trim(); await db.savePage(page); route(); }
+      const r = await ask({ title: 'Seitenzahl', message: 'Wie im Buch gedruckt. Wird normalerweise automatisch erkannt.',
+        input: { value: page.label || '', numeric: true }, buttons: [CANCEL, { label: 'Speichern', value: 'ok', primary: true }] });
+      if (r) { page.label = r.text; await db.savePage(page); route(); }
     } else if (c === 'redo') {
-      if (page.edited && !confirm('Deine Änderungen an dieser Seite gehen verloren. Fortfahren?')) return;
+      if (page.edited && !(await ask({ title: 'Neu umwandeln?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
+        buttons: [CANCEL, { label: 'Neu umwandeln', value: true, danger: true }] }))) return;
       const r = modernize(page.ocr, { flow: settings.flow });
       Object.assign(page, { text: r.text, uncertain: r.uncertain, edited: false });
       await db.savePage(page);
@@ -715,7 +823,7 @@ async function viewPage(id, params) {
     } else if (c === 'copy') {
       copyText(page.text || '');
     } else if (c === 'delete') {
-      if (confirm(`${pageName(page)} löschen?`)) {
+      if (await ask({ title: `${pageName(page)} löschen?`, buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] })) {
         await db.deletePage(id);
         location.hash = next ? `#/page/${next.id}` : prev ? `#/page/${prev.id}` : `#/book/${page.bookId}`;
       }
@@ -780,6 +888,12 @@ async function viewSettings() {
     title: 'Einstellungen',
     back: '#/',
     body: `
+      <h2>Anzeige</h2>
+      <div class="segmented" data-role="size">
+        ${[[15, 'Klein'], [18, 'Normal'], [21, 'Groß'], [25, 'Sehr groß']].map(([v, l]) => `<button class="${settings.textSize === v ? 'on' : ''}" data-size="${v}">${l}</button>`).join('')}
+      </div>
+      <p class="text size-preview">Textgröße beim Lesen und Bearbeiten.</p>
+
       <h2>Texterkennung</h2>
       <label class="toggle"><input type="checkbox" data-set="flow" ${settings.flow ? 'checked' : ''}>
         <span>Zeilen zu Absätzen zusammenfügen<br><small>Silbentrennung am Zeilenende wird aufgelöst.</small></span></label>
@@ -808,6 +922,12 @@ async function viewSettings() {
 
       <h2>Über</h2>
       <p class="muted">Werkzeugkasten ${APP_VERSION} · Texterkennung: Tesseract (offline) mit Fraktur-Modell „deu_latf“.</p>`,
+  });
+  main.querySelectorAll('[data-size]').forEach((b) => {
+    b.onclick = () => {
+      settings.textSize = Number(b.dataset.size); saveSettings();
+      main.querySelectorAll('[data-size]').forEach((x) => x.classList.toggle('on', x === b));
+    };
   });
   main.querySelector('[data-action="workers"]').onchange = (e) => {
     ocr.setWorkers(e.target.checked ? 2 : 1);
@@ -878,7 +998,7 @@ async function viewSettings() {
           if (await sheet('Sicherung ist bereit', [{ label: 'Sicherung teilen / speichern', value: 'go' }])) {
             try { await navigator.share({ files: [file], title: name }); localStorage.setItem('lastBackup', String(Date.now())); toast('Sicherung erstellt'); } catch (e2) { if (e2.name !== 'AbortError') logError('backup', e2); }
           }
-        } else if (e && e.name !== 'AbortError') { logError('backup', e); alert('Sicherung fehlgeschlagen: ' + (e.message || e)); }
+        } else if (e && e.name !== 'AbortError') { logError('backup', e); ask({ title: 'Sicherung fehlgeschlagen', message: String(e.message || e) }); }
       }
     } else {
       const a = document.createElement('a');
@@ -892,11 +1012,12 @@ async function viewSettings() {
     input.onchange = async () => {
       try {
         const data = JSON.parse(await input.files[0].text());
-        if (!confirm(`Sicherung mit ${data.books?.length || 0} Büchern und ${data.pages?.length || 0} Seiten einspielen? Vorhandene Einträge mit gleicher Kennung werden überschrieben.`)) return;
+        if (!(await ask({ title: 'Sicherung einspielen?', message: `${data.books?.length || 0} Bücher und ${data.pages?.length || 0} Seiten. Gleiche Bücher/Seiten auf diesem iPhone werden dabei überschrieben.`,
+          buttons: [CANCEL, { label: 'Einspielen', value: true, primary: true }] }))) return;
         await db.importAll(data);
         toast('Sicherung wiederhergestellt');
       } catch (e) {
-        alert('Wiederherstellen fehlgeschlagen: ' + (e.message || e));
+        ask({ title: 'Wiederherstellen fehlgeschlagen', message: String(e.message || e) });
       }
     };
     input.click();

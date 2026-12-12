@@ -111,7 +111,7 @@ h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacin
 .pager-book { font-size: 13px; color: var(--muted); text-align: center; max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .text {
   white-space: pre-wrap; background: var(--card); border-radius: var(--radius); padding: 18px;
-  font-family: "Iowan Old Style", "Palatino", Georgia, serif; font-size: 18px; line-height: 1.6;
+  font-family: "Iowan Old Style", "Palatino", Georgia, serif; font-size: var(--text-size, 18px); line-height: 1.6;
   -webkit-user-select: text; user-select: text; margin-bottom: 14px;
 }
 mark { color: inherit; border-radius: 3px; padding: 0 1px; }
@@ -120,7 +120,7 @@ mark.hit { background: var(--hit); }
 .legend { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
 .editor {
   width: 100%; min-height: calc(100vh - 220px); font-family: "Iowan Old Style", "Palatino", Georgia, serif;
-  font-size: 18px; line-height: 1.6; padding: 16px; border: 0; border-radius: var(--radius);
+  font-size: var(--text-size, 18px); line-height: 1.6; padding: 16px; border: 0; border-radius: var(--radius);
   background: var(--card); color: var(--text); resize: vertical;
 }
 
@@ -172,3 +172,29 @@ mark.hit { background: var(--hit); }
 .fallback-text { width: 100%; height: 45vh; font: 15px/1.4 -apple-system, sans-serif; padding: 12px; border: 0; background: var(--card); color: var(--text); }
 .toast.update { border: 0; font: inherit; cursor: pointer; }
 .big.warn { color: #ff9500; }
+/* Dialog */
+.dialog-wrap { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 160; display: grid; place-items: center; padding: 20px; }
+.dialog { background: var(--card); border-radius: 16px; padding: 20px; width: 100%; max-width: 380px; box-shadow: 0 10px 40px rgba(0,0,0,.3); }
+.dialog h3 { margin: 0 0 8px; font-size: 19px; }
+.dialog p { margin: 0 0 14px; color: var(--muted); }
+.dialog-input { width: 100%; font: inherit; font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); margin-bottom: 14px; }
+.dialog-buttons { display: flex; gap: 10px; }
+.dialog-buttons .btn { flex: 1; background: var(--bg); }
+.dialog-buttons .btn.primary { background: var(--accent); }
+.dialog-buttons.stacked { flex-direction: column; }
+.btn.danger { color: var(--danger); }
+.btn-row .btn.wide { flex: 1.6; }
+.text mark.unsure { cursor: pointer; text-decoration: underline dotted; }
+
+.continue { margin: 0 0 16px; }
+.queue-status { font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 8px; margin: 10px 4px 0; }
+.queue-status:empty { display: none; }
+.spinner.small { width: 16px; height: 16px; border-width: 2px; margin: 0; display: inline-block; flex: none; }
+.howto { padding: 16px; }
+.howto ol { margin: 8px 0; padding-left: 20px; }
+.howto li { margin: 6px 0; }
+.howto small { color: var(--muted); }
+.segmented { display: flex; background: var(--card); border-radius: var(--radius); padding: 4px; gap: 4px; }
+.segmented button { flex: 1; border: 0; background: none; font: inherit; font-size: 15px; padding: 10px 4px; border-radius: 9px; color: var(--text); cursor: pointer; }
+.segmented button.on { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+.size-preview { margin-top: 8px; padding: 12px 16px; }
