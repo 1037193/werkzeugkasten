@@ -1,6 +1,6 @@
 // Service Worker: macht die App offline nutzbar.
 // Bei jeder Änderung an der App VERSION erhöhen, damit das iPhone die neue Version lädt.
-const VERSION = 'v1.1.0';
+const VERSION = 'v1.2.1';
 const CACHE = `werkzeugkasten-${VERSION}`;
 const FILES = [
   './',
@@ -18,7 +18,10 @@ const FILES = [
   'vendor/tesseract/tesseract.min.js',
   'vendor/tesseract/worker.min.js',
   'vendor/tesseract/tesseract-core-simd-lstm.wasm.js',
-  'vendor/tesseract/lang/deu_latf.traineddata.gz',
+  'vendor/tesseract/lang/deu_latf.traineddata',
+  'samples/selbsttest.png',
+  'js/log.js',
+  'js/selftest.js',
 ];
 
 self.addEventListener('install', (e) => {

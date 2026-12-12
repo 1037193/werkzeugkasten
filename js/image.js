@@ -466,3 +466,36 @@ export function splitStrips({ gray, width: w, height: h }, n = 2) {
   }
   return rects;
 }
+
+// ---------- Bildqualität ----------
+// Schärfe: mittlere Kantenstärke (Laplace) im inneren Bereich, bezogen auf den Kontrast.
+// Gemessen auf einer auf ca. 900 px Breite verkleinerten Kopie, damit der Wert nicht von der
+// Fotoauflösung abhängt. Schwellwert siehe SHARPNESS_MIN (an echten Fotos kalibriert).
+export const SHARPNESS_MIN = 0.06;
+
+export function sharpness({ gray, width: W, height: H }) {
+  const f = Math.max(1, Math.round(W / 900));
+  const w = Math.floor(W / f), h = Math.floor(H / f);
+  const g = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let dy = 0; dy < f; dy++) for (let dx = 0; dx < f; dx++) s += gray[(y * f + dy) * W + x * f + dx];
+      g[y * w + x] = s / (f * f);
+    }
+  }
+  const x0 = Math.floor(w * 0.15), x1 = Math.floor(w * 0.85);
+  const y0 = Math.floor(h * 0.15), y1 = Math.floor(h * 0.85);
+  let sum = 0, n = 0, lo = 255, hi = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = y * w + x;
+      const v = g[i];
+      sum += Math.abs(4 * v - g[i - 1] - g[i + 1] - g[i - w] - g[i + w]);
+      n++;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  return n ? sum / n / Math.max(1, hi - lo) : 0;
+}

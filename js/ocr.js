@@ -2,9 +2,35 @@
 // Jede Seite wird in Abschnitte (Streifen oder Spalten) zerlegt, die parallel erkannt werden.
 import * as db from './db.js';
 import { modernize, extractPageNumber } from './modernize.js';
+import { logError } from './log.js';
 
 const abs = (p) => new URL(p, document.baseURI).href;
-export const WORKERS = 2; // iPhone: zwei Hochleistungskerne
+// Absturzschutz: Wird die App während der Erkennung von iOS beendet (z. B. Speichermangel),
+// bleibt die Markierung "ocrBusy" stehen. Beim nächsten Start wird dann nur noch ein Rechenkern genutzt.
+const crashed = localStorage.getItem('ocrBusy') === '1';
+if (crashed) {
+  localStorage.setItem('ocrWorkers', '1');
+  localStorage.removeItem('ocrBusy');
+  logError('ocr', 'App wurde während der Texterkennung beendet – nutze ab jetzt 1 Rechenkern');
+}
+export let WORKERS = Number(localStorage.getItem('ocrWorkers')) || 2; // iPhone: zwei Hochleistungskerne
+export const recoveredFromCrash = crashed;
+
+export function setWorkers(n) {
+  localStorage.setItem('ocrWorkers', String(n));
+  WORKERS = n;
+}
+
+function markBusy(on) {
+  if (on && document.visibilityState === 'visible') localStorage.setItem('ocrBusy', '1');
+  else localStorage.removeItem('ocrBusy');
+}
+// Normales Schließen/Wegwechseln ist kein Absturz
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') markBusy(false);
+  else { if (running) markBusy(true); kick(); }
+});
+window.addEventListener('pagehide', () => markBusy(false));
 
 let poolPromise = null;
 let running = false;
@@ -22,11 +48,12 @@ function emit(ev) {
 }
 
 async function createWorker() {
+  if (typeof Tesseract === 'undefined') throw new Error('Texterkennung (tesseract.min.js) wurde nicht geladen');
   const w = await Tesseract.createWorker('deu_latf', 1 /* nur LSTM */, {
     workerPath: abs('vendor/tesseract/worker.min.js'),
     corePath: abs('vendor/tesseract/tesseract-core-simd-lstm.wasm.js'),
     langPath: abs('vendor/tesseract/lang'),
-    gzip: true,
+    gzip: false,
     workerBlobURL: false,
   });
   await w.setParameters({ tessedit_pageseg_mode: '3' });
@@ -105,6 +132,7 @@ async function finish(job, error) {
   jobs.delete(page.id);
   if (error) {
     console.error(error);
+    logError('ocr-page', error);
     page.status = 'error';
     page.error = String(error && error.message || error);
   } else {
@@ -168,12 +196,14 @@ export async function resume() {
 export async function kick() {
   if (running) return;
   running = true;
+  markBusy(true);
   let failed = false;
   try {
     const pool = await getPool();
     await Promise.all(pool.map(workerLoop));
   } catch (e) {
     console.error(e);
+    logError('ocr-start', e);
     failed = true;
     // Engine konnte nicht starten: wartende Seiten als Fehler markieren
     for (const p of await db.pagesByStatus('processing')) {
@@ -184,6 +214,7 @@ export async function kick() {
     }
   } finally {
     running = false;
+    markBusy(false);
     emit({ type: 'idle' });
     // Falls während des Abschlusses neue Seiten dazukamen
     if (!failed && (await db.pagesByStatus('queued')).length) kick();
@@ -193,4 +224,10 @@ export async function kick() {
 export function progressOf(pageId) {
   const job = jobs.get(pageId);
   return job ? 1 - job.remaining / (job.total || 1) : null;
+}
+
+// Für den Selbsttest: einen einsatzbereiten Erkennungs-Worker liefern
+export async function testWorker() {
+  const pool = await getPool();
+  return pool[pool.length - 1];
 }

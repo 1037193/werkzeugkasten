@@ -35,3 +35,8 @@ Neue Werkzeuge kommen als weitere Kachel auf der Startseite und als eigene Ansic
 python3 -m http.server 8000
 ```
 Dann http://localhost:8000 öffnen.
+
+## Selbsttest-Probebild
+
+`samples/selbsttest.png`: Anfang von Grimms „Froschkönig“ (gemeinfrei), gesetzt in der Fraktur-Schrift
+UnifrakturMaguntia (© Peter Wiegel, j. 'mach' wust; SIL Open Font License 1.1).

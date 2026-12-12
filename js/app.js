@@ -1,12 +1,15 @@
 import * as db from './db.js';
 import * as ocr from './ocr.js';
 import { modernize } from './modernize.js';
+import { installGlobalHandlers, logError, readLog, clearLog } from './log.js';
+import { runSelfTest, isStandalone } from './selftest.js';
 import {
   loadImage, rotateCanvas, detectCorners, warpPage, preprocess, detectRegions, splitStrips,
+  sharpness, SHARPNESS_MIN,
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.1';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -142,6 +145,30 @@ function statusBadge(p, progress) {
   }
 }
 
+// Kopieren mit Ausweichlösung: Gelingt der direkte Zugriff auf die Zwischenablage nicht
+// (Safari erlaubt ihn nur unmittelbar nach einem Tippen), wird der Text markiert angezeigt.
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Text kopiert');
+  } catch (e) {
+    showTextFallback(text, 'Text ist markiert – tippe auf „Kopieren“ im Menü.');
+  }
+}
+
+function showTextFallback(text, hint) {
+  const el = document.createElement('div');
+  el.className = 'sheet-wrap';
+  el.innerHTML = `<div class="sheet"><p class="sheet-title">${esc(hint)}</p>
+    <textarea class="fallback-text" readonly>${esc(text)}</textarea>
+    <button class="sheet-item cancel">Schließen</button></div>`;
+  el.querySelector('.cancel').onclick = () => el.remove();
+  document.body.appendChild(el);
+  const ta = el.querySelector('textarea');
+  ta.focus();
+  ta.setSelectionRange(0, text.length);
+}
+
 async function share({ title, text, asFile }) {
   try {
     if (asFile) {
@@ -164,7 +191,9 @@ async function share({ title, text, asFile }) {
       toast('In die Zwischenablage kopiert');
     }
   } catch (e) {
-    if (e && e.name !== 'AbortError') toast('Teilen fehlgeschlagen');
+    if (e && e.name === 'AbortError') return;
+    logError('share', e);
+    showTextFallback(text, 'Teilen hat nicht geklappt – der Text ist markiert und kann kopiert werden.');
   }
 }
 
@@ -204,6 +233,13 @@ async function viewHome() {
     title: 'Werkzeugkasten',
     actions: '<a class="bar-btn" href="#/settings" aria-label="Einstellungen">⚙︎</a>',
     body: `
+      ${!isStandalone() && !/^(localhost|127\.)/.test(location.hostname) ? `<div class="notice">
+        <b>Bitte als App installieren:</b> Tippe unten auf <b>Teilen</b> → <b>„Zum Home-Bildschirm“</b> und öffne die App
+        danach nur noch über das neue Symbol. In Safari gespeicherte Daten sind dort nicht sichtbar und
+        können nach 7 Tagen ohne Nutzung gelöscht werden.</div>` : ''}
+      ${ocr.recoveredFromCrash ? `<div class="notice">Die App wurde während der Texterkennung von iOS beendet
+        (vermutlich Speichermangel). Zur Sicherheit wird jetzt nur noch ein Rechenkern genutzt – einstellbar unter ⚙︎.
+        Unterbrochene Seiten werden automatisch fortgesetzt.</div>` : ''}
       <div class="tiles">
         <a class="tile" href="#/scanner">
           <span class="tile-icon">📖</span>
@@ -225,11 +261,15 @@ async function viewScanner() {
   const pages = await db.allPages();
   const count = {};
   for (const p of pages) count[p.bookId] = (count[p.bookId] || 0) + 1;
+  const lastBackup = Number(localStorage.getItem('lastBackup') || 0);
+  const newSince = pages.filter((p) => p.status === 'done' && (p.updatedAt || 0) > lastBackup).length;
+  const remind = newSince >= 20 && Date.now() - lastBackup > 14 * 86400000;
   const main = layout({
     title: 'Fraktur-Scanner',
     back: '#/',
     actions: '<a class="bar-btn" href="#/search" aria-label="Suchen">⌕</a>',
     body: `
+      ${remind ? `<a class="notice" href="#/settings">💾 ${newSince} Seiten sind noch nicht gesichert${lastBackup ? ` (letzte Sicherung ${new Date(lastBackup).toLocaleDateString('de-DE')})` : ''}. Jetzt Sicherung erstellen ›</a>` : ''}
       <button class="btn primary block" data-action="new-book">＋ Neues Buch</button>
       ${books.length ? `<ul class="list">${books.map((b) => `
         <li><a href="#/book/${b.id}">
@@ -310,6 +350,8 @@ async function viewBook(id) {
     if (files.length) startCrop(id, files, false);
   };
   $app.querySelector('[data-action="menu"]').onclick = async () => {
+    // Text vorab zusammenstellen: Teilen/Kopieren muss direkt nach dem Tippen passieren (Safari)
+    const text = await bookText(book, sortPages(await db.listPages(id)));
     const choice = await sheet(book.title, [
       { label: 'Ganzes Buch teilen (Notizen, Pages …)', value: 'share' },
       { label: 'Als Textdatei teilen / sichern', value: 'file' },
@@ -336,10 +378,8 @@ async function viewBook(id) {
       }
       return;
     }
-    const text = await bookText(book, sortPages(await db.listPages(id)));
     if (choice === 'copy') {
-      await navigator.clipboard.writeText(text);
-      toast('Text kopiert');
+      copyText(text);
     } else {
       share({ title: book.title, text, asFile: choice === 'file' });
     }
@@ -492,10 +532,20 @@ async function viewCrop() {
   if (skip) skip.onclick = () => { releaseCanvas(source); nextCrop(); };
 
   main.querySelector('[data-action="ok"]').onclick = async () => {
-    const stop = busy('Seite wird aufbereitet …');
+    let stop = busy('Seite wird aufbereitet …');
     try {
       await new Promise((r) => setTimeout(r, 30));
       const warped = warpPage(source, corners);
+      const sharp = sharpness(warped);
+      if (sharp < SHARPNESS_MIN) {
+        stop();
+        if (!confirm('Das Foto wirkt unscharf oder verwackelt – die Texterkennung wird dann deutlich schlechter.\n\nOK = trotzdem verwenden\nAbbrechen = verwerfen und neu fotografieren')) {
+          releaseCanvas(source);
+          if (st.fromCamera) { st.retake = true; location.hash = '#/next'; } else nextCrop();
+          return;
+        }
+        stop = busy('Seite wird aufbereitet …');
+      }
       const bin = preprocess(warped);
       const regions = detectRegions(bin) || splitStrips(bin, ocr.WORKERS);
       const c = grayToCanvas(bin);
@@ -532,14 +582,18 @@ function nextCrop() {
 async function viewNext() {
   const st = cropState;
   if (!st) { location.hash = '#/scanner'; return; }
+  const retake = st.retake;
+  st.retake = false;
   const main = layout({
-    title: 'Seite hinzugefügt',
+    title: retake ? 'Foto verworfen' : 'Seite hinzugefügt',
     back: `#/book/${st.bookId}`,
     body: `
       <div class="center">
-        <p class="big">✓</p>
+        ${retake ? `<p class="big warn">↺</p>
+        <p>Tipp: Handy ruhig halten, auf den Text tippen zum Scharfstellen, für gutes Licht sorgen.</p>
+        <button class="btn primary block" data-action="again">📷 Seite neu fotografieren</button>` : `<p class="big">✓</p>
         <p>Die Seite wird im Hintergrund erkannt.<br>Du kannst gleich weiterscannen.</p>
-        <button class="btn primary block" data-action="again">📷 Nächste Seite fotografieren</button>
+        <button class="btn primary block" data-action="again">📷 Nächste Seite fotografieren</button>`}
         <a class="btn block" href="#/book/${st.bookId}">Fertig</a>
       </div>`,
   });
@@ -659,8 +713,7 @@ async function viewPage(id, params) {
       await db.savePage(page);
       renderRead();
     } else if (c === 'copy') {
-      await navigator.clipboard.writeText(page.text || '');
-      toast('Text kopiert');
+      copyText(page.text || '');
     } else if (c === 'delete') {
       if (confirm(`${pageName(page)} löschen?`)) {
         await db.deletePage(id);
@@ -739,14 +792,62 @@ async function viewSettings() {
       ${avg ? `<p class="muted">Erkennungsdauer: Ø ${avg} s pro Seite (letzte ${timed.length} Seiten)</p>` : ''}
 
       <h2>Datensicherung</h2>
-      <p class="muted">Deine Texte liegen nur auf diesem iPhone. Erstelle ab und zu eine Sicherung (z. B. in iCloud Drive).</p>
+      <p class="muted">Deine Texte liegen nur auf diesem iPhone. <b>Wird das App-Symbol vom Home-Bildschirm gelöscht, sind
+        alle Daten weg.</b> Erstelle deshalb regelmäßig eine Sicherung (z. B. in iCloud Drive).
+        ${localStorage.getItem('lastBackup') ? `Letzte Sicherung: ${new Date(Number(localStorage.getItem('lastBackup'))).toLocaleString('de-DE')}` : 'Noch keine Sicherung erstellt.'}</p>
       <button class="btn block" data-action="backup">Sicherung erstellen</button>
       <button class="btn block" data-action="restore">Sicherung wiederherstellen</button>
       <p class="muted">${esc(usage)}${persisted ? ' · dauerhafter Speicher aktiv' : ''}</p>
 
+      <h2>Prüfen &amp; Fehlersuche</h2>
+      <button class="btn block" data-action="selftest">Selbsttest starten</button>
+      <div data-role="selftest"></div>
+      <label class="toggle"><input type="checkbox" data-action="workers" ${ocr.WORKERS > 1 ? 'checked' : ''}>
+        <span>Zwei Rechenkerne für die Texterkennung<br><small>Schneller. Ausschalten, falls die App beim Erkennen abstürzt.</small></span></label>
+      <button class="btn block" data-action="log">Fehlerprotokoll anzeigen (${readLog().length})</button>
+
       <h2>Über</h2>
       <p class="muted">Werkzeugkasten ${APP_VERSION} · Texterkennung: Tesseract (offline) mit Fraktur-Modell „deu_latf“.</p>`,
   });
+  main.querySelector('[data-action="workers"]').onchange = (e) => {
+    ocr.setWorkers(e.target.checked ? 2 : 1);
+    toast('Wird beim nächsten Öffnen der App wirksam');
+  };
+  main.querySelector('[data-action="selftest"]').onclick = async (e) => {
+    const btn = e.target;
+    const $out = main.querySelector('[data-role="selftest"]');
+    btn.disabled = true;
+    btn.textContent = 'Selbsttest läuft …';
+    const render = (results) => {
+      $out.innerHTML = `<ul class="list">${results.map((r) => `<li class="check">
+        <span class="check-icon">${r.ok === true ? '✅' : r.ok === 'warn' ? '⚠️' : '❌'}</span>
+        <span><b>${esc(r.name)}</b>${r.detail ? `<br><small>${esc(r.detail)}</small>` : ''}</span></li>`).join('')}</ul>`;
+    };
+    const results = await runSelfTest(render);
+    btn.disabled = false;
+    btn.textContent = 'Selbsttest erneut starten';
+    const summary = `Werkzeugkasten ${APP_VERSION} – Selbsttest ${new Date().toLocaleString('de-DE')}\n` +
+      results.map((r) => `${r.ok === true ? 'OK' : r.ok === 'warn' ? 'WARNUNG' : 'FEHLER'}: ${r.name}${r.detail ? ' – ' + r.detail : ''}`).join('\n');
+    const copy = document.createElement('button');
+    copy.className = 'btn block';
+    copy.textContent = 'Ergebnis kopieren (zum Weitergeben)';
+    copy.onclick = () => copyText(summary);
+    $out.appendChild(copy);
+  };
+  main.querySelector('[data-action="log"]').onclick = async () => {
+    const log = readLog();
+    const text = log.length
+      ? log.map((l) => `${l.t} [${l.where}] ${l.msg}${l.stack ? '\n   ' + l.stack : ''}`).join('\n')
+      : 'Keine Fehler protokolliert.';
+    const choice = await sheet(`${log.length} Einträge`, [
+      { label: 'Protokoll kopieren', value: 'copy' },
+      { label: 'Protokoll anzeigen', value: 'show' },
+      { label: 'Protokoll leeren', value: 'clear', danger: true },
+    ]);
+    if (choice === 'copy') copyText(`Werkzeugkasten ${APP_VERSION}\n${navigator.userAgent}\n\n${text}`);
+    else if (choice === 'show') showTextFallback(text, 'Fehlerprotokoll');
+    else if (choice === 'clear') { clearLog(); route(); }
+  };
   main.querySelectorAll('[data-set]').forEach((el) => {
     el.onchange = () => { settings[el.dataset.set] = el.checked; saveSettings(); };
   });
@@ -767,7 +868,18 @@ async function viewSettings() {
     const name = `Werkzeugkasten-Sicherung-${new Date().toISOString().slice(0, 10)}.json`;
     const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: name }); } catch (e) { /* abgebrochen */ }
+      try {
+        await navigator.share({ files: [file], title: name });
+        localStorage.setItem('lastBackup', String(Date.now()));
+        toast('Sicherung erstellt');
+      } catch (e) {
+        if (e && e.name === 'NotAllowedError') {
+          // Safari: zu lange seit dem Tippen – mit einem zweiten Tippen erneut versuchen
+          if (await sheet('Sicherung ist bereit', [{ label: 'Sicherung teilen / speichern', value: 'go' }])) {
+            try { await navigator.share({ files: [file], title: name }); localStorage.setItem('lastBackup', String(Date.now())); toast('Sicherung erstellt'); } catch (e2) { if (e2.name !== 'AbortError') logError('backup', e2); }
+          }
+        } else if (e && e.name !== 'AbortError') { logError('backup', e); alert('Sicherung fehlgeschlagen: ' + (e.message || e)); }
+      }
     } else {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(file); a.download = name; a.click();
@@ -814,16 +926,28 @@ async function route() {
     }
   } catch (e) {
     console.error(e);
+    logError('route', e);
     $app.innerHTML = `<div class="center"><p>Es ist ein Fehler aufgetreten.</p><p class="muted">${esc(e.message || e)}</p><a class="btn" href="#/">Zur Startseite</a></div>`;
   }
 }
 
+installGlobalHandlers();
 window.addEventListener('hashchange', route);
 route();
 ocr.resume();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Service Worker:', e));
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch((e) => logError('sw', e));
+  // Neue Version wurde im Hintergrund geladen
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    const t = document.createElement('button');
+    t.className = 'toast show update';
+    t.textContent = 'Neue Version verfügbar – tippen zum Laden';
+    t.onclick = () => location.reload();
+    document.body.appendChild(t);
+  });
 }
 
 // Für automatische Tests
