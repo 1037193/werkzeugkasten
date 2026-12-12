@@ -1,0 +1,37 @@
+# Werkzeugkasten
+
+Persönliche Web-App fürs iPhone. Wird über Safari → Teilen → „Zum Home-Bildschirm“ installiert
+und läuft danach offline. Alle Daten bleiben auf dem Gerät.
+
+## Werkzeuge
+
+### 📖 Fraktur-Scanner
+- Buchseiten fotografieren (oder aus der Fotomediathek wählen)
+- Seite wird automatisch erkannt, entzerrt und für die Texterkennung aufbereitet
+- Texterkennung offline mit Tesseract (Modell `deu_latf`, Fraktur)
+- Zweispaltige Seiten (z. B. Kochbücher mit Zutaten links) werden abschnittsweise gelesen
+- Umwandlung in moderne Schrift: ſ → s, ch/ck-Ligaturen, Silbentrennung am Zeilenende
+- Unsicher erkannte Wörter werden gelb markiert
+- Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
+
+## Aufbau
+
+| Datei | Zweck |
+|---|---|
+| `index.html` | Einstiegsseite |
+| `js/app.js` | Oberfläche und Navigation |
+| `js/db.js` | lokale Datenbank (IndexedDB) |
+| `js/image.js` | Seitenerkennung, Entzerren, Aufbereitung, Spaltenerkennung |
+| `js/ocr.js` | Warteschlange für die Texterkennung |
+| `js/modernize.js` | Umwandlung in modernen Text |
+| `sw.js` | Offline-Zwischenspeicher – **bei jeder Änderung `VERSION` erhöhen** |
+| `vendor/tesseract/` | Tesseract.js (Apache-2.0) und Fraktur-Modell aus tessdata_fast (Apache-2.0) |
+
+Neue Werkzeuge kommen als weitere Kachel auf der Startseite und als eigene Ansichten in `js/` dazu.
+
+## Lokal testen
+
+```bash
+python3 -m http.server 8000
+```
+Dann http://localhost:8000 öffnen.
