@@ -3,6 +3,7 @@
 import * as db from './db.js';
 import { modernize, extractPageNumber } from './modernize.js';
 import { logError } from './log.js';
+import * as spell from './spell.js';
 
 const abs = (p) => new URL(p, document.baseURI).href;
 // Absturzschutz: Wird die App während der Erkennung von iOS beendet (z. B. Speichermangel),
@@ -138,7 +139,8 @@ async function finish(job, error) {
   } else {
     const { number, ocr } = extractPageNumber({ paras: job.results.flat() });
     const settings = JSON.parse(localStorage.getItem('settings') || '{}');
-    const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false });
+    if (settings.spell !== false) await spell.ready().catch((e) => logError('wortliste', e));
+    const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell });
     Object.assign(page, { ocr, text, uncertain, edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
     if (number != null && !page.label) page.label = String(number);
     delete page.image; // Foto wird nach der Erkennung nicht mehr gebraucht
@@ -161,13 +163,17 @@ async function workerLoop(w) {
       let img = job.canvas;
       if (task.rect) {
         const { left, top, width, height } = task.rect;
+        // Maßstab: alle Bereiche auf eine einheitliche Zeilenhöhe bringen
+        const k = task.rect.scale || 1;
+        const W = Math.round(width * k), H = Math.round(height * k);
         const pad = 24; // weißer Rand verbessert die Erkennung am Ausschnittrand
         img = document.createElement('canvas');
-        img.width = width + 2 * pad; img.height = height + 2 * pad;
+        img.width = W + 2 * pad; img.height = H + 2 * pad;
         const ctx = img.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
         ctx.fillStyle = '#fff';
         ctx.fillRect(0, 0, img.width, img.height);
-        ctx.drawImage(job.canvas, left, top, width, height, pad, pad, width, height);
+        ctx.drawImage(job.canvas, left, top, width, height, pad, pad, W, H);
       }
       const { data } = await w.recognize(img, {}, { blocks: true, text: false });
       if (img !== job.canvas) { img.width = 0; img.height = 0; }

@@ -189,14 +189,14 @@ function polyArea(q) {
 
 // ---------- Entzerren ----------
 // corners: 4 Punkte [oben-links, oben-rechts, unten-rechts, unten-links], normiert 0..1
-export function warpPage(canvas, corners) {
+export function warpPage(canvas, corners, { minW = 1800, maxW = 2600 } = {}) {
   const sw = canvas.width, sh = canvas.height;
   const pts = corners.map(([x, y]) => [x * sw, y * sh]);
   const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   let W = Math.max(dist(pts[0], pts[1]), dist(pts[3], pts[2]));
   let H = Math.max(dist(pts[0], pts[3]), dist(pts[1], pts[2]));
   // Zielbreite 1800–2600 px: kleine Fotos werden vergrößert, große verkleinert
-  const target = Math.min(2600, Math.max(1800, W));
+  const target = Math.min(maxW, Math.max(minW, W));
   const s = target / W;
   W = Math.round(W * s);
   H = Math.round(H * s);
@@ -251,13 +251,14 @@ function homography(from, to) {
 
 // ---------- Aufbereitung für die Texterkennung ----------
 // Schatten/Vergilbung ausgleichen (Division durch weichgezeichneten Hintergrund) und binarisieren.
-export function preprocess({ gray, width: w, height: h }) {
+export function preprocess({ gray, width: w, height: h }, { binarize = true } = {}) {
   const r = Math.max(8, Math.round(w / 60));
   const bg = boxBlur(gray, w, h, r);
   const norm = new Uint8ClampedArray(w * h);
   for (let i = 0; i < norm.length; i++) {
     norm[i] = bg[i] ? Math.min(255, (gray[i] * 255) / bg[i]) : 255;
   }
+  if (!binarize) return { gray: norm, width: w, height: h };
   const t = otsu(norm);
   for (let i = 0; i < norm.length; i++) norm[i] = norm[i] > t ? 255 : 0;
   return { gray: norm, width: w, height: h };
@@ -498,4 +499,75 @@ export function sharpness({ gray, width: W, height: H }) {
     }
   }
   return n ? sum / n / Math.max(1, hi - lo) : 0;
+}
+
+// ---------- Zeilenabstand messen ----------
+// Liefert den typischen Abstand zweier Textzeilen (in Pixeln) im Bereich r,
+// ermittelt über die Autokorrelation des Zeilen-Tintenprofils. 0 = unbekannt.
+export function linePitch({ gray, width: w }, r) {
+  const xa = r.left + Math.floor(r.width * 0.1), xb = r.left + Math.ceil(r.width * 0.9);
+  const n = r.height;
+  if (n < 60) return 0;
+  const p = new Float64Array(n);
+  let mean = 0;
+  for (let y = 0; y < n; y++) {
+    const row = (r.top + y) * w;
+    let ink = 0;
+    for (let x = xa; x < xb; x++) if (gray[row + x] < 128) ink++;
+    p[y] = ink;
+    mean += ink;
+  }
+  mean /= n;
+  for (let y = 0; y < n; y++) p[y] -= mean;
+  let e0 = 0;
+  for (let y = 0; y < n; y++) e0 += p[y] * p[y];
+  if (!e0) return 0;
+  const maxLag = Math.min(250, Math.floor(n / 2));
+  const ac = new Float64Array(maxLag + 1);
+  for (let lag = 12; lag <= maxLag; lag++) {
+    let s = 0;
+    for (let y = 0; y + lag < n; y++) s += p[y] * p[y + lag];
+    ac[lag] = s / e0;
+  }
+  // erstes deutliches lokales Maximum
+  let best = 0, bestV = 0.15;
+  for (let lag = 13; lag < maxLag; lag++) {
+    if (ac[lag] > ac[lag - 1] && ac[lag] >= ac[lag + 1] && ac[lag] > bestV) {
+      // Ein Vielfaches eines früheren Maximums zählt nicht
+      best = lag; bestV = ac[lag];
+      break;
+    }
+  }
+  return best;
+}
+
+// ---------- Komplette Aufbereitung einer entzerrten Seite ----------
+// Graustufen-Normalisierung, Binarisierung, Entkrümmung gewölbter Seiten,
+// Spalten/Streifen und je Bereich ein Maßstab für eine einheitliche Zeilenhöhe.
+export const TARGET_PITCH = 40;
+
+export function preparePage(warped, nStrips, { dewarp = null } = {}) {
+  const bin = preprocess(warped);
+  let curved = 0;
+  if (dewarp) {
+    try {
+      const tr = dewarp.traceSegments(bin);
+      const field = tr && dewarp.fitField(tr, 3);
+      // Unplausibel starke Verschiebungen deuten auf eine Fehlmessung hin
+      if (field) {
+        const backup = bin.gray.slice();
+        curved = dewarp.applyField([bin], field);
+        if (curved > bin.height * 0.08) { bin.gray.set(backup); curved = 0; }
+        else for (let i = 0; i < bin.gray.length; i++) bin.gray[i] = bin.gray[i] < 128 ? 0 : 255;
+      }
+    } catch (e) {
+      console.warn('Entkrümmung übersprungen', e);
+    }
+  }
+  const regions = detectRegions(bin) || splitStrips(bin, nStrips) || [{ left: 0, top: 0, width: bin.width, height: bin.height }];
+  for (const r of regions) {
+    const lp = linePitch(bin, r);
+    r.scale = lp ? Math.round(Math.min(1.5, Math.max(0.4, TARGET_PITCH / lp)) * 1000) / 1000 : 1;
+  }
+  return { bin, regions, curved };
 }

@@ -8,10 +8,12 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 ### 📖 Fraktur-Scanner
 - Buchseiten fotografieren (oder aus der Fotomediathek wählen)
 - Seite wird automatisch erkannt, entzerrt und für die Texterkennung aufbereitet
+- Gewölbte Seiten werden entkrümmt (Zeilen werden verfolgt und gerade gezogen), Schriftgrößen angeglichen
 - Texterkennung offline mit Tesseract (Modell `deu_latf`, Fraktur)
 - Zweispaltige Seiten (z. B. Kochbücher mit Zutaten links) werden abschnittsweise gelesen
 - Umwandlung in moderne Schrift: ſ → s, ch/ck-Ligaturen, Silbentrennung am Zeilenende
-- Unsicher erkannte Wörter werden gelb markiert
+- Wörterbuch-Korrektur typischer Fraktur-Verwechslungen (Z/H, S/F, t/g, d/ck …), Bruchzahlen (½, ¼, ⅛)
+- Unsicher erkannte und unbekannte Wörter werden gelb markiert
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau
@@ -23,7 +25,10 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 | `js/db.js` | lokale Datenbank (IndexedDB) |
 | `js/image.js` | Seitenerkennung, Entzerren, Aufbereitung, Spaltenerkennung |
 | `js/ocr.js` | Warteschlange für die Texterkennung |
+| `js/dewarp.js` | Entkrümmung gewölbter Seiten |
+| `js/spell.js` | Wörterbuch-Korrektur |
 | `js/modernize.js` | Umwandlung in modernen Text |
+| `data/woerter-de.txt` | Deutsche Wortliste mit Häufigkeiten, abgeleitet aus [wordfreq](https://github.com/rspeer/wordfreq) (Daten: CC BY-SA 4.0) |
 | `sw.js` | Offline-Zwischenspeicher – **bei jeder Änderung `VERSION` erhöhen** |
 | `vendor/tesseract/` | Tesseract.js (Apache-2.0) und Fraktur-Modell aus tessdata_fast (Apache-2.0) |
 

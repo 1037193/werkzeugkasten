@@ -1,10 +1,12 @@
 // Selbsttest: prüft auf dem iPhone, ob alles funktioniert, was hier nicht getestet werden kann.
+import * as spell from './spell.js';
+import * as dewarp from './dewarp.js';
 import * as db from './db.js';
 import { modernize } from './modernize.js';
 import { blocksToOcr, testWorker } from './ocr.js';
 
 const CRITICAL_FILES = [
-  'index.html', 'js/app.js', 'js/ocr.js', 'js/image.js', 'js/db.js', 'js/modernize.js',
+  'index.html', 'js/app.js', 'js/ocr.js', 'js/image.js', 'js/db.js', 'js/modernize.js', 'js/dewarp.js', 'js/spell.js', 'data/woerter-de.txt',
   'vendor/tesseract/tesseract.min.js', 'vendor/tesseract/worker.min.js',
   'vendor/tesseract/tesseract-core-simd-lstm.wasm.js', 'vendor/tesseract/lang/deu_latf.traineddata',
 ];
@@ -66,7 +68,32 @@ export async function runSelfTest(report) {
       `${found.length}/${EXPECTED.length} Testwörter erkannt · Laden ${(tLoad / 1000).toFixed(1)} s · Erkennen ${(tRec / 1000).toFixed(1)} s`);
   } catch (e) { add(false, 'Texterkennung', e.message); }
 
-  // 6. Gerät
+  // 6. Wörterbuch und Entkrümmung
+  try {
+    const t0 = performance.now();
+    await spell.ready();
+    const r = spell.correctWord('Hammelfleifch', 50);
+    add(r.word === 'Hammelfleisch', 'Wörterbuch', `geladen in ${((performance.now() - t0) / 1000).toFixed(1)} s · Probe: „Hammelfleifch“ → „${r.word}“`);
+  } catch (e) { add(false, 'Wörterbuch', e.message); }
+  try {
+    // künstlich gekrümmte Zeilen müssen gerade gerichtet werden
+    const w = 1200, h = 900, gray = new Uint8Array(w * h).fill(255);
+    const bend = (x) => 40 * ((x - w) / w) ** 2;
+    for (let line = 0; line < 14; line++) {
+      for (let x = 60; x < w - 60; x++) {
+        if (x % 23 > 17) continue; // Wortzwischenräume andeuten
+        const y0 = 80 + line * 55 + bend(x);
+        for (let y = Math.round(y0); y < y0 + 16; y++) gray[y * w + x] = 0;
+      }
+    }
+    const img = { gray, width: w, height: h };
+    const tr = dewarp.traceSegments(img);
+    const field = tr && dewarp.fitField(tr, 3);
+    const shift = field ? dewarp.applyField([img], field) : 0;
+    add(shift > 20 && shift < 60, 'Entkrümmung', field ? `Krümmung erkannt, bis ${Math.round(shift)} px ausgeglichen` : 'keine Zeilen gefunden');
+  } catch (e) { add(false, 'Entkrümmung', e.message); }
+
+  // 7. Gerät
   add(true, 'Gerät', `${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '')} · Kerne: ${navigator.hardwareConcurrency || '?'}`);
   return results;
 }

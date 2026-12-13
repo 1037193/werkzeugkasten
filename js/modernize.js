@@ -32,7 +32,7 @@ function lineQuality(words) {
 const endsWithBreak = (w) => w && w.t.length > 1 && HYPHENS.test(w.t);
 const joinWords = (a, b) => { a.t = a.t.replace(HYPHENS, '') + b.t; a.c = Math.min(a.c, b.c); };
 
-export function modernize(ocr, { flow = true } = {}) {
+export function modernize(ocr, { flow = true, spell = null } = {}) {
   // paras: Liste von Absätzen; Absatz = Liste von Zeilen; Zeile = Liste von {t, c}
   const paras = [];
 
@@ -93,6 +93,23 @@ export function modernize(ocr, { flow = true } = {}) {
     if (out.length) paras.push([out]);
   }
 
+  // Wörterbuch-Korrektur (falls geladen)
+  const corrections = [];
+  if (spell && spell.isReady()) {
+    for (const lines of paras) for (const words of lines) for (const w of words) {
+      const before = w.t;
+      const f = spell.fixFraction(w.t);
+      if (f) { w.t = f.t; w.c = Math.min(w.c, 60); continue; }
+      const r = spell.correctToken(w.t, w.c);
+      if (r.changed) {
+        w.t = r.t;
+        // sichere Korrekturen nicht markieren, unsichere immer
+        w.c = r.sure ? Math.max(w.c, UNCERTAIN_BELOW) : Math.min(w.c, 60);
+        corrections.push([before, w.t]);
+      } else if (!r.known) w.c = Math.min(w.c, 60); // Wort unbekannt → prüfen lassen
+    }
+  }
+
   // Text zusammensetzen und Positionen unsicherer Wörter merken
   let text = '';
   const uncertain = [];
@@ -107,7 +124,7 @@ export function modernize(ocr, { flow = true } = {}) {
       });
     });
   });
-  return { text, uncertain };
+  return { text, uncertain, corrections };
 }
 
 // ---------- Seitenzahl ----------
@@ -127,15 +144,16 @@ function asNumber(token) {
 export function extractPageNumber(ocr) {
   const paras = (ocr.paras || []).map((p) => ({ ...p, lines: p.lines.slice() }));
   const candidates = [];
-  if (paras.length) {
-    candidates.push({ pi: 0, li: 0 });
-    const lp = paras.length - 1;
-    candidates.push({ pi: lp, li: paras[lp].lines.length - 1 });
-  }
+  // die ersten und letzten zwei Zeilen der Seite prüfen (darunter kann Randgekritzel stehen)
+  const all = [];
+  paras.forEach((p, pi) => p.lines.forEach((_, li) => all.push({ pi, li })));
+  const pick = [all[0], all[all.length - 1], all[1], all[all.length - 2]];
+  for (const c of pick) if (c && !candidates.includes(c)) candidates.push(c);
   for (const { pi, li } of candidates) {
     const line = paras[pi] && paras[pi].lines[li];
     if (!line) continue;
-    const words = line.words.map((w) => w[0]).filter((t) => t && /[\p{L}\d]/u.test(t));
+    // Störzeichen vom Seitenrand (kurz und unsicher) nicht mitzählen
+    const words = line.words.filter((w) => w[0] && /[\p{L}\d]/u.test(w[0]) && !(w[1] < 60 && w[0].length <= 3 && !/\d/.test(w[0]))).map((w) => w[0]);
     if (words.length !== 1) continue;
     const n = asNumber(words[0]);
     if (n == null) continue;

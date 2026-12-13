@@ -1,25 +1,33 @@
 import * as db from './db.js';
 import * as ocr from './ocr.js';
+import * as dewarp from './dewarp.js';
+import * as spell from './spell.js';
 import { modernize } from './modernize.js';
 import { installGlobalHandlers, logError, readLog, clearLog } from './log.js';
 import { runSelfTest, isStandalone } from './selftest.js';
 import {
-  loadImage, rotateCanvas, detectCorners, warpPage, preprocess, detectRegions, splitStrips,
+  loadImage, rotateCanvas, detectCorners, warpPage, preparePage,
   sharpness, SHARPNESS_MIN,
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.4.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Einstellungen ----------
-const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, textSize: 18 },
+const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, spell: true, textSize: 18 },
   JSON.parse(localStorage.getItem('settings') || '{}'));
 function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); applyTextSize(); }
 function applyTextSize() { document.documentElement.style.setProperty('--text-size', `${settings.textSize}px`); }
 applyTextSize();
+
+// Erkennungsergebnis erneut in Text umwandeln (mit Wörterbuch, falls eingeschaltet)
+async function remodernize(ocrResult) {
+  if (settings.spell) await spell.ready().catch((e) => logError('wortliste', e));
+  return modernize(ocrResult, { flow: settings.flow, spell: settings.spell ? spell : null });
+}
 
 // ---------- Hilfsfunktionen ----------
 let cleanup = [];
@@ -585,8 +593,7 @@ async function viewCrop() {
 
   // Seite aufbereiten und in die Warteschlange stellen
   async function store(warped) {
-    const bin = preprocess(warped);
-    const regions = detectRegions(bin) || splitStrips(bin, ocr.WORKERS);
+    const { bin, regions } = preparePage(warped, ocr.WORKERS, { dewarp });
     const c = grayToCanvas(bin);
     const blob = await canvasToBlob(c, 'image/png');
     releaseCanvas(c);
@@ -816,7 +823,7 @@ async function viewPage(id, params) {
     } else if (c === 'redo') {
       if (page.edited && !(await ask({ title: 'Neu umwandeln?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
         buttons: [CANCEL, { label: 'Neu umwandeln', value: true, danger: true }] }))) return;
-      const r = modernize(page.ocr, { flow: settings.flow });
+      const r = await remodernize(page.ocr);
       Object.assign(page, { text: r.text, uncertain: r.uncertain, edited: false });
       await db.savePage(page);
       renderRead();
@@ -899,6 +906,8 @@ async function viewSettings() {
         <span>Zeilen zu Absätzen zusammenfügen<br><small>Silbentrennung am Zeilenende wird aufgelöst.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="markUncertain" ${settings.markUncertain ? 'checked' : ''}>
         <span>Unsicher erkannte Wörter gelb markieren</span></label>
+      <label class="toggle"><input type="checkbox" data-set="spell" ${settings.spell ? 'checked' : ''}>
+        <span>Wörterbuch-Korrektur<br><small>Behebt typische Fraktur-Verwechslungen (z.&nbsp;B. „Zitze“ → „Hitze“) und markiert unbekannte Wörter.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="pageMarkers" ${settings.pageMarkers ? 'checked' : ''}>
         <span>Seitenangaben beim Export einfügen</span></label>
       <button class="btn block" data-action="reapply">Alle unbearbeiteten Seiten neu umwandeln</button>
@@ -976,7 +985,8 @@ async function viewSettings() {
     let n = 0;
     for (const p of await db.allPages()) {
       if (p.status !== 'done' || p.edited || !p.ocr) continue;
-      Object.assign(p, modernize(p.ocr, { flow: settings.flow }));
+      const r = await remodernize(p.ocr);
+      Object.assign(p, { text: r.text, uncertain: r.uncertain });
       await db.savePage(p);
       n++;
     }
