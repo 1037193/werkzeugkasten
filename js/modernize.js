@@ -32,7 +32,7 @@ function lineQuality(words) {
 const endsWithBreak = (w) => w && w.t.length > 1 && HYPHENS.test(w.t);
 const joinWords = (a, b) => { a.t = a.t.replace(HYPHENS, '') + b.t; a.c = Math.min(a.c, b.c); };
 
-export function modernize(ocr, { flow = true, spell = null } = {}) {
+export function modernize(ocr, { flow = true, spell = null, learned = null } = {}) {
   // paras: Liste von Absätzen; Absatz = Liste von Zeilen; Zeile = Liste von {t, c}
   const paras = [];
 
@@ -93,21 +93,37 @@ export function modernize(ocr, { flow = true, spell = null } = {}) {
     if (out.length) paras.push([out]);
   }
 
-  // Wörterbuch-Korrektur (falls geladen)
+  // Gelerntes aus dem Buch, dann Wörterbuch-Korrektur (falls geladen)
   const corrections = [];
-  if (spell && spell.isReady()) {
-    for (const lines of paras) for (const words of lines) for (const w of words) {
-      const before = w.t;
-      const f = spell.fixFraction(w.t);
-      if (f) { w.t = f.t; w.c = Math.min(w.c, 60); continue; }
-      const r = spell.correctToken(w.t, w.c);
-      if (r.changed) {
-        w.t = r.t;
-        // sichere Korrekturen nicht markieren, unsichere immer
-        w.c = r.sure ? Math.max(w.c, UNCERTAIN_BELOW) : Math.min(w.c, 60);
+  const useSpell = spell && spell.isReady();
+  if (useSpell) spell.setContext(learned);
+  const lkey = (t) => t.toLowerCase().replace(/ß/g, 'ss');
+  for (const lines of paras) for (const words of lines) for (const w of words) {
+    const before = w.t;
+    w.raw = before; // so wie erkannt – zum Lernen aus Korrekturen
+    if (learned) {
+      const m = before.match(/^([^\p{L}\d½¼¾⅛⅓]*)(.*?)([^\p{L}\d½¼¾⅛⅓]*)$/u);
+      const core = m ? m[2] : before;
+      const fx = core && Object.prototype.hasOwnProperty.call(learned.fix, core) ? learned.fix[core] : null;
+      if (fx) {
+        w.t = m[1] + fx.to + m[3];
+        // Zahlen nie still ersetzen; sonst erst ab mehrfacher Bestätigung unmarkiert
+        w.c = fx.n >= learned.sureAfter && !/[\d½¼¾⅛⅓%]/.test(core + fx.to) ? Math.max(w.c, UNCERTAIN_BELOW) : Math.min(w.c, 60);
         corrections.push([before, w.t]);
-      } else if (!r.known) w.c = Math.min(w.c, 60); // Wort unbekannt → prüfen lassen
+        continue;
+      }
+      if (core && learned.words.has(lkey(core))) { w.c = Math.max(w.c, UNCERTAIN_BELOW); continue; }
     }
+    if (!useSpell) continue;
+    const f = spell.fixFraction(w.t);
+    if (f) { w.t = f.t; w.c = Math.min(w.c, 60); continue; }
+    const r = spell.correctToken(w.t, w.c);
+    if (r.changed) {
+      w.t = r.t;
+      // sichere Korrekturen nicht markieren, unsichere immer
+      w.c = r.sure ? Math.max(w.c, UNCERTAIN_BELOW) : Math.min(w.c, 60);
+      corrections.push([before, w.t]);
+    } else if (!r.known) w.c = Math.min(w.c, 60); // Wort unbekannt → prüfen lassen
   }
 
   // Text zusammensetzen und Positionen unsicherer Wörter merken
@@ -119,7 +135,11 @@ export function modernize(ocr, { flow = true, spell = null } = {}) {
       if (li) text += '\n';
       words.forEach((w, wi) => {
         if (wi) text += ' ';
-        if (w.c < UNCERTAIN_BELOW && /[\p{L}\d]/u.test(w.t)) uncertain.push([text.length, text.length + w.t.length]);
+        if (w.c < UNCERTAIN_BELOW && /[\p{L}\d]/u.test(w.t)) {
+          const u = [text.length, text.length + w.t.length];
+          if (w.raw && w.raw !== w.t) u.push(w.raw);
+          uncertain.push(u);
+        }
         text += w.t;
       });
     });

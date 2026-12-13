@@ -27,8 +27,22 @@ export function ready() {
   return loading;
 }
 export const isReady = () => !!lex;
+// Häufigkeitsklasse eines Wortes (kleiner = häufiger, Infinity = unbekannt)
+export const frequency = (w) => (lex ? cost(w) : Infinity);
 
 const key = (w) => w.toLowerCase().replace(/ß/g, 'ss').replace(/ſ/g, 's');
+
+// Im aktuellen Buch gelernte Wörter und Verwechslungen (siehe learn.js)
+let extraWords = null, extraRules = [];
+let ctxRef = null;
+export function setContext(ctx) {
+  if (ctx === ctxRef) return;
+  ctxRef = ctx;
+  extraWords = ctx && ctx.words && ctx.words.size ? ctx.words : null;
+  extraRules = (ctx && ctx.rules) || [];
+  cache.clear();
+}
+const BOOK_WORD_COST = 2.5; // im Buch bestätigte Wörter gelten als sehr häufig
 
 // Einzelwort oder Zusammensetzung (z. B. „klein|gehackten“, „Schinken|scheiben“)
 const LINK = ['', 's', 'es', 'n', 'en', 'e', 'er'];
@@ -36,6 +50,7 @@ const LINK = ['', 's', 'es', 'n', 'en', 'e', 'er'];
 const PREFIXES = ['ab', 'an', 'auf', 'aus', 'bei', 'durch', 'ein', 'mit', 'nach', 'vor', 'zu', 'zer', 'ver', 'ent', 'emp', 'er', 'be', 'ge', 'um', 'über', 'unter', 'weg', 'zurück', 'heraus', 'herein', 'hinein', 'heran', 'darüber', 'dazu', 'hin', 'her', 'los', 'fest', 'fort', 'weiter', 'wieder', 'zusammen', 'gar', 'weich', 'klein', 'fein', 'durchein'];
 function cost(w, depth = 0) {
   const k = key(w);
+  if (extraWords && extraWords.has(k)) return BOOK_WORD_COST;
   const c = lex.get(k);
   if (c !== undefined && c <= 5.5) return c;
   if (depth === 0) {
@@ -102,6 +117,10 @@ const LETTERS = 'abcdefghijklmnopqrstuvwxyzäöüß';
 
 function edits(w, allowGeneric) {
   const out = [];
+  for (const [a, b] of extraRules) {
+    let i = w.indexOf(a);
+    while (i >= 0) { out.push([w.slice(0, i) + b + w.slice(i + a.length), 0.3, false]); i = w.indexOf(a, i + 1); }
+  }
   for (const [a, b, c] of RULES) {
     let i = w.indexOf(a);
     while (i >= 0) {
@@ -140,7 +159,7 @@ export function correctWord(w, conf = 0) {
     const prev = seen.get(cand);
     if (prev !== undefined && prev <= ch) return;
     seen.set(cand, ch);
-    const lc = ch >= GENERIC ? (lex.get(key(cand)) ?? Infinity) : cost(cand);
+    const lc = ch >= GENERIC ? (extraWords && extraWords.has(key(cand)) ? BOOK_WORD_COST : lex.get(key(cand)) ?? Infinity) : cost(cand);
     if (lc === Infinity) return;
     best.set(cand, ch + LAMBDA * lc);
   };

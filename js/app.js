@@ -2,6 +2,7 @@ import * as db from './db.js';
 import * as ocr from './ocr.js';
 import * as dewarp from './dewarp.js';
 import * as spell from './spell.js';
+import * as learn from './learn.js';
 import { modernize } from './modernize.js';
 import { installGlobalHandlers, logError, readLog, clearLog } from './log.js';
 import { runSelfTest, isStandalone } from './selftest.js';
@@ -11,7 +12,7 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -24,9 +25,80 @@ function applyTextSize() { document.documentElement.style.setProperty('--text-si
 applyTextSize();
 
 // Erkennungsergebnis erneut in Text umwandeln (mit Wörterbuch, falls eingeschaltet)
-async function remodernize(ocrResult) {
+async function remodernize(ocrResult, book) {
   if (settings.spell) await spell.ready().catch((e) => logError('wortliste', e));
-  return modernize(ocrResult, { flow: settings.flow, spell: settings.spell ? spell : null });
+  return modernize(ocrResult, { flow: settings.flow, spell: settings.spell ? spell : null, learned: book ? learn.context(book) : null });
+}
+
+// Gelerntes auf andere, unbearbeitete Seiten des Buchs anwenden
+async function reapplyBook(book, exceptId, onlyWith = null) {
+  let n = 0;
+  for (const p of await db.listPages(book.id)) {
+    if (p.id === exceptId || p.edited || p.status !== 'done' || !p.ocr) continue;
+    if (onlyWith && !onlyWith.some((w) => learn.occurrences([p], w))) continue;
+    const r = await remodernize(p.ocr, book);
+    if (r.text === p.text && JSON.stringify(r.uncertain) === JSON.stringify(p.uncertain)) continue;
+    Object.assign(p, { text: r.text, uncertain: r.uncertain });
+    await db.savePage(p);
+    n++;
+  }
+  return n;
+}
+
+// Nach einer Korrektur: fragen, ob sie auch auf den übrigen Seiten gelten soll
+async function offerApply(book, pageId, pairs) {
+  if (!pairs.length) return;
+  const pages = await db.listPages(book.id);
+  const froms = pairs.map(([a]) => a);
+  const n = froms.reduce((s, f) => s + learn.occurrences(pages, f, pageId), 0);
+  if (!n) { toast('Gemerkt – gilt für neue Seiten dieses Buchs'); return; }
+  const what = pairs.length === 1 ? `„${pairs[0][0]}“ → „${pairs[0][1]}“` : `${pairs.length} Korrekturen`;
+  const ok = await ask({ title: 'Auch auf anderen Seiten?', message: `${what}: kommt noch ${n === 1 ? 'an 1 Stelle' : `an ${n} Stellen`} in diesem Buch vor. Dort ebenfalls korrigieren? (Seiten, die du von Hand bearbeitet hast, bleiben unverändert.)`,
+    buttons: [{ label: 'Nur neue Seiten', value: false }, { label: 'Überall korrigieren', value: true, primary: true }] });
+  if (!ok) return;
+  const stop = busy('Wird übernommen …');
+  try { const k = await reapplyBook(book, pageId, froms); toast(`${k} ${k === 1 ? 'Seite' : 'Seiten'} aktualisiert`); } finally { stop(); }
+}
+
+// Wischen nach links zeigt „Löschen“ (wie in iOS-Listen)
+function swipeToDelete(list, onDelete) {
+  let start = null, cur = null, dx = 0, horiz = null;
+  const close = (li) => { if (li) { li.classList.remove('swiped'); li.querySelector('.swipe-body').style.transform = ''; } };
+  list.addEventListener('touchstart', (e) => {
+    const li = e.target.closest('li[data-swipe]');
+    if (cur && cur !== li) close(cur);
+    if (!li || e.target.closest('.swipe-del')) { start = null; return; }
+    start = { x: e.touches[0].clientX, y: e.touches[0].clientY, open: li.classList.contains('swiped') };
+    cur = li; dx = 0; horiz = null;
+  }, { passive: true });
+  list.addEventListener('touchmove', (e) => {
+    if (!start) return;
+    const mx = e.touches[0].clientX - start.x, my = e.touches[0].clientY - start.y;
+    if (horiz === null && Math.abs(mx) + Math.abs(my) > 8) horiz = Math.abs(mx) > Math.abs(my);
+    if (!horiz) return;
+    e.preventDefault();
+    cur.classList.add('swiping');
+    dx = Math.min(0, Math.max(-120, mx + (start.open ? -88 : 0)));
+    const body = cur.querySelector('.swipe-body');
+    body.style.transition = 'none';
+    body.style.transform = `translateX(${dx}px)`;
+  }, { passive: false });
+  list.addEventListener('touchend', () => {
+    if (!start || !cur) return;
+    cur.classList.remove('swiping');
+    const body = cur.querySelector('.swipe-body');
+    body.style.transition = '';
+    if (horiz && dx < -44) { cur.classList.add('swiped'); body.style.transform = 'translateX(-88px)'; }
+    else if (horiz || start.open) close(cur);
+    start = null;
+  });
+  // Antippen eines geöffneten Eintrags schließt ihn nur
+  list.addEventListener('click', (e) => {
+    const del = e.target.closest('.swipe-del');
+    if (del) { e.preventDefault(); onDelete(del.closest('li[data-swipe]').dataset.swipe); return; }
+    const li = e.target.closest('li.swiped');
+    if (li) { e.preventDefault(); close(li); }
+  }, true);
 }
 
 // ---------- Hilfsfunktionen ----------
@@ -51,6 +123,18 @@ function toast(msg, ms = 2200) {
   document.body.appendChild(t);
   setTimeout(() => t.classList.add('show'));
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, ms);
+}
+
+// Hinweis mit „Rückgängig“-Knopf
+function undoToast(msg, onUndo, ms = 5000) {
+  const t = document.createElement('div');
+  t.className = 'toast undo';
+  t.innerHTML = `<span>${esc(msg)}</span><button>Rückgängig</button>`;
+  document.body.appendChild(t);
+  setTimeout(() => t.classList.add('show'));
+  const hide = () => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
+  const timer = setTimeout(hide, ms);
+  t.querySelector('button').onclick = () => { clearTimeout(timer); hide(); onUndo(); };
 }
 
 function busy(msg) {
@@ -255,7 +339,8 @@ function highlight(text, { uncertain = [], query = '' } = {}) {
     let pos = 0;
     for (const [i, [a, b]] of uncertain.entries()) {
       if (a < pos || b > text.length) continue;
-      html += esc(text.slice(pos, a)) + `<mark class="unsure" data-u="${i}">${esc(text.slice(a, b))}</mark>`;
+      const raw = uncertain[i][2];
+      html += esc(text.slice(pos, a)) + `<mark class="unsure" data-u="${i}"${raw ? ` data-raw="${esc(raw)}"` : ''}>${esc(text.slice(a, b))}</mark>`;
       pos = b;
     }
     html += esc(text.slice(pos));
@@ -380,13 +465,25 @@ async function viewBook(id) {
       return;
     }
     $pages.innerHTML = shown.map((p) => `
-      <li data-page="${p.id}"><a href="#/page/${p.id}${q ? `?q=${encodeURIComponent($filter.value.trim())}` : ''}">
+      <li data-page="${p.id}" data-swipe="${p.id}" class="swipe"><button class="swipe-del" aria-label="Löschen">Löschen</button>
+        <a class="swipe-body" href="#/page/${p.id}${q ? `?q=${encodeURIComponent($filter.value.trim())}` : ''}">
         <span class="li-title">${esc(pageName(p))} ${statusBadge(p, ocr.progressOf(p.id))}</span>
         <span class="li-sub">${p.status === 'done' ? esc(snippet(p.text)) || '<i>kein Text erkannt</i>' : p.status === 'error' ? esc(p.error || '') : '&nbsp;'}</span>
       </a></li>`).join('') || '<li class="empty">Keine Treffer.</li>';
+    if (!localStorage.getItem('swipeHint') && pages.length >= 2) {
+      $pages.insertAdjacentHTML('beforebegin', '<p class="muted small-hint" data-role="hint">Tipp: Seite nach links wischen zum Löschen.</p>');
+      localStorage.setItem('swipeHint', '1');
+    }
   }
   await render();
   $filter.oninput = render;
+  swipeToDelete($pages, async (pageId) => {
+    const p = pages.find((x) => x.id === pageId);
+    if (!p) return;
+    await db.deletePage(pageId);
+    await render();
+    undoToast(`${pageName(p)} gelöscht`, async () => { await db.savePage(p); if (p.status === 'queued') ocr.kick(); await render(); });
+  });
 
   onCleanup(ocr.onUpdate((ev) => {
     if (ev.type === 'progress') {
@@ -413,6 +510,7 @@ async function viewBook(id) {
       { label: 'Als Textdatei teilen / sichern', value: 'file' },
       { label: 'Text kopieren', value: 'copy' },
       { label: settings.pageMarkers ? 'Seitenangaben im Export: an' : 'Seitenangaben im Export: aus', value: 'markers' },
+      { label: `Gelernte Korrekturen (${learn.count(book)})`, value: 'learned' },
       { label: 'Umbenennen', value: 'rename' },
       { label: 'Buch löschen', value: 'delete', danger: true },
     ]);
@@ -422,6 +520,7 @@ async function viewBook(id) {
       toast(settings.pageMarkers ? 'Seitenangaben werden mit exportiert' : 'Export ohne Seitenangaben');
       return;
     }
+    if (choice === 'learned') { location.hash = `#/learned/${id}`; return; }
     if (choice === 'rename') {
       const r = await ask({ title: 'Buch umbenennen', input: { value: book.title }, buttons: [CANCEL, { label: 'Speichern', value: 'ok', primary: true }] });
       if (r && r.text) { book.title = r.text; await db.saveBook(book); route(); }
@@ -751,15 +850,36 @@ async function viewPage(id, params) {
         buttons: [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }],
       });
       if (!r) return;
-      const word = r.value === 'keep' ? t.slice(a, b) : r.text;
+      const shown = t.slice(a, b);
+      const word = r.value === 'keep' ? shown : r.text;
       const delta = word.length - (b - a);
       page.text = t.slice(0, a) + word + t.slice(b);
-      page.uncertain = page.uncertain.filter((_, k) => k !== i).map(([x, y]) => (x >= b ? [x + delta, y + delta] : [x, y]));
-      if (r.value === 'fix') page.edited = true;
+      page.uncertain = page.uncertain.filter((_, k) => k !== i).map((u) => (u[0] >= b ? [u[0] + delta, u[1] + delta, ...u.slice(2)] : u));
+      if (r.value === 'fix' && word !== shown) page.edited = true;
       await db.savePage(page);
       const y = window.scrollY;
       renderRead();
       window.scrollTo(0, y);
+      // Aus der Korrektur lernen (pro Buch)
+      if (!book) return;
+      Object.assign(book, await db.getBook(book.id)); // aktuellen Stand holen
+      let pairs = [];
+      if (r.value === 'keep' || word === shown) {
+        learn.recordWord(book, shown);
+        await db.saveBook(book);
+        reapplyBook(book, id, [learn.splitToken(shown).core]).catch((e) => logError('lernen', e));
+      } else {
+        const from = learn.splitToken(m.dataset.raw || shown).core;
+        const to = learn.splitToken(word).core;
+        // Ein häufiges, gültiges Wort nicht buchweit ersetzen (das wäre meist falsch) – nur das neue Wort merken
+        if (!m.dataset.raw && spell.isReady() && spell.frequency(from) < 4.5) learn.recordWord(book, to);
+        else if (learn.recordFix(book, from, to)) pairs = [[from, to]];
+        // auch das angezeigte Wort merken, falls die Wörterbuch-Korrektur es schon verändert hatte
+        const sc = learn.splitToken(shown).core;
+        if (m.dataset.raw && sc !== from && spell.isReady() && !spell.correctWord(sc, 95).known) learn.recordFix(book, sc, learn.splitToken(word).core);
+        await db.saveBook(book);
+        await offerApply(book, id, pairs);
+      }
     };
     $body.querySelector('[data-action="share"]').onclick = () =>
       share({ title: `${book ? book.title + ' – ' : ''}${pageName(page)}`, text: page.text || '' });
@@ -778,6 +898,17 @@ async function viewPage(id, params) {
         <button class="btn primary block" data-action="done">Fertig</button>
       </div>`;
     const ta = $body.querySelector('[data-role="editor"]');
+    const textAtStart = page.text || '';
+    let learnedDone = false;
+    const learnEdit = async () => {
+      if (learnedDone || !book || page.text === textAtStart) return [];
+      learnedDone = true;
+      Object.assign(book, await db.getBook(book.id));
+      if (settings.spell) await spell.ready().catch(() => {});
+      const pairs = learn.learnFromEdit(book, textAtStart, page.text);
+      await db.saveBook(book);
+      return pairs;
+    };
     let timer;
     const save = async () => {
       clearTimeout(timer);
@@ -789,8 +920,12 @@ async function viewPage(id, params) {
       }
     };
     ta.oninput = () => { clearTimeout(timer); timer = setTimeout(save, 600); };
-    onCleanup(save);
-    $body.querySelector('[data-action="done"]').onclick = async () => { await save(); editing = false; renderRead(); };
+    onCleanup(async () => { await save(); await learnEdit(); });
+    $body.querySelector('[data-action="done"]').onclick = async () => {
+      await save(); editing = false; renderRead();
+      const pairs = await learnEdit();
+      if (book && pairs.length) await offerApply(book, id, pairs);
+    };
     ta.focus();
   }
 
@@ -823,7 +958,7 @@ async function viewPage(id, params) {
     } else if (c === 'redo') {
       if (page.edited && !(await ask({ title: 'Neu umwandeln?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
         buttons: [CANCEL, { label: 'Neu umwandeln', value: true, danger: true }] }))) return;
-      const r = await remodernize(page.ocr);
+      const r = await remodernize(page.ocr, book);
       Object.assign(page, { text: r.text, uncertain: r.uncertain, edited: false });
       await db.savePage(page);
       renderRead();
@@ -836,6 +971,43 @@ async function viewPage(id, params) {
       }
     }
   };
+}
+
+// ---------- Gelernte Korrekturen ----------
+async function viewLearned(bookId) {
+  const book = await db.getBook(bookId);
+  if (!book) { location.hash = '#/scanner'; return; }
+  const L = learn.ensure(book);
+  const main = layout({ title: 'Gelernte Korrekturen', back: `#/book/${bookId}`, body: '<div data-role="out"></div>' });
+  const $out = main.querySelector('[data-role="out"]');
+  function render() {
+    const fixes = Object.entries(L.fix).sort((a, b) => b[1].n - a[1].n || a[0].localeCompare(b[0], 'de'));
+    const words = Object.keys(L.words).sort((a, b) => a.localeCompare(b, 'de'));
+    const rules = Object.entries(L.rules).filter(([, n]) => n >= 2);
+    const item = (kind, key, html) => `<li class="swipe" data-swipe="${esc(kind + ':' + encodeURIComponent(key))}"><button class="swipe-del">Löschen</button><div class="swipe-body learned-item">${html}</div></li>`;
+    $out.innerHTML = `
+      <p class="muted">Was du in „${esc(book.title)}“ korrigierst, wird hier gemerkt und auf neuen Seiten automatisch angewendet. Falsch Gelerntes nach links wischen und löschen.</p>
+      ${!fixes.length && !words.length ? '<p class="empty">Noch nichts gelernt. Tippe in einer Seite auf ein gelbes Wort und korrigiere es.</p>' : ''}
+      ${fixes.length ? `<h2>Ersetzungen</h2><ul class="list" data-role="list">${fixes.map(([a, f]) => item('fix', a,
+        `<span><s>${esc(a)}</s> → <b>${esc(f.to)}</b></span><small>${f.n >= learn.SURE_AFTER ? `${f.n}× bestätigt` : 'noch markiert'}</small>`)).join('')}</ul>` : ''}
+      ${words.length ? `<h2>Wörter dieses Buchs</h2><ul class="list" data-role="list">${words.map((w) => item('words', w, `<span>${esc(w)}</span>`)).join('')}</ul>` : ''}
+      ${rules.length ? `<h2>Typische Verwechslungen</h2><ul class="list" data-role="list">${rules.map(([r, n]) => item('rules', r, `<span>${esc(r)}</span><small>${n}×</small>`)).join('')}</ul>` : ''}
+      ${fixes.length || words.length ? '<button class="btn block" data-action="apply">Auf alle unbearbeiteten Seiten anwenden</button>' : ''}`;
+    $out.querySelectorAll('[data-role="list"]').forEach((ul) => swipeToDelete(ul, async (k) => {
+      const kind = k.slice(0, k.indexOf(':')), key = decodeURIComponent(k.slice(k.indexOf(':') + 1));
+      const old = L[kind][key];
+      learn.forget(book, kind, key);
+      await db.saveBook(book);
+      render();
+      undoToast('Gelöscht', async () => { L[kind][key] = old; await db.saveBook(book); render(); });
+    }));
+    const ap = $out.querySelector('[data-action="apply"]');
+    if (ap) ap.onclick = async () => {
+      const stop = busy('Wird angewendet …');
+      try { const n = await reapplyBook(book, null); toast(`${n} ${n === 1 ? 'Seite' : 'Seiten'} aktualisiert`); } finally { stop(); }
+    };
+  }
+  render();
 }
 
 // ---------- Suche ----------
@@ -983,9 +1155,10 @@ async function viewSettings() {
   main.querySelector('[data-action="reapply"]').onclick = async () => {
     const stop = busy('Wird umgewandelt …');
     let n = 0;
+    const books = new Map((await db.listBooks()).map((b) => [b.id, b]));
     for (const p of await db.allPages()) {
       if (p.status !== 'done' || p.edited || !p.ocr) continue;
-      const r = await remodernize(p.ocr);
+      const r = await remodernize(p.ocr, books.get(p.bookId));
       Object.assign(p, { text: r.text, uncertain: r.uncertain });
       await db.savePage(p);
       n++;
@@ -1053,6 +1226,7 @@ async function route() {
       case 'next': return await viewNext();
       case 'search': return await viewSearch(params);
       case 'settings': return await viewSettings();
+      case 'learned': return await viewLearned(parts[1]);
       default: location.hash = '#/';
     }
   } catch (e) {

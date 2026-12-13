@@ -14,6 +14,8 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 - Umwandlung in moderne Schrift: ſ → s, ch/ck-Ligaturen, Silbentrennung am Zeilenende
 - Wörterbuch-Korrektur typischer Fraktur-Verwechslungen (Z/H, S/F, t/g, d/ck …), Bruchzahlen (½, ¼, ⅛)
 - Unsicher erkannte und unbekannte Wörter werden gelb markiert
+- Lernt pro Buch aus Korrekturen: feste Ersetzungen, Wörter des Buchs, typische Verwechslungen (Liste im Buchmenü)
+- Seiten in der Liste nach links wischen zum Löschen (mit „Rückgängig“)
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau
@@ -27,6 +29,7 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 | `js/ocr.js` | Warteschlange für die Texterkennung |
 | `js/dewarp.js` | Entkrümmung gewölbter Seiten |
 | `js/spell.js` | Wörterbuch-Korrektur |
+| `js/learn.js` | Lernen aus Korrekturen (pro Buch) |
 | `js/modernize.js` | Umwandlung in modernen Text |
 | `data/woerter-de.txt` | Deutsche Wortliste mit Häufigkeiten, abgeleitet aus [wordfreq](https://github.com/rspeer/wordfreq) (Daten: CC BY-SA 4.0) |
 | `sw.js` | Offline-Zwischenspeicher – **bei jeder Änderung `VERSION` erhöhen** |

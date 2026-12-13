@@ -4,6 +4,7 @@ import * as db from './db.js';
 import { modernize, extractPageNumber } from './modernize.js';
 import { logError } from './log.js';
 import * as spell from './spell.js';
+import * as learn from './learn.js';
 
 const abs = (p) => new URL(p, document.baseURI).href;
 // Absturzschutz: Wird die App während der Erkennung von iOS beendet (z. B. Speichermangel),
@@ -140,7 +141,8 @@ async function finish(job, error) {
     const { number, ocr } = extractPageNumber({ paras: job.results.flat() });
     const settings = JSON.parse(localStorage.getItem('settings') || '{}');
     if (settings.spell !== false) await spell.ready().catch((e) => logError('wortliste', e));
-    const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell });
+    const book = await db.getBook(page.bookId);
+    const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
     Object.assign(page, { ocr, text, uncertain, edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
     if (number != null && !page.label) page.label = String(number);
     delete page.image; // Foto wird nach der Erkennung nicht mehr gebraucht
