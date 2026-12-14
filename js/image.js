@@ -1,3 +1,4 @@
+import { crc32 } from './docx.js';
 // Bildverarbeitung: Foto laden, Seitenecken finden, entzerren, für die Texterkennung aufbereiten.
 
 const MAX_SOURCE = 3200; // längste Kante des Arbeitsbilds (Speichergrenzen von iOS)
@@ -650,4 +651,50 @@ export function detectSpread(canvas) {
     releaseCanvas(c);
     return q.map(([x, y]) => [(a + x * (b - a)) / W, y]);
   });
+}
+
+// ---------- Platzsparendes Speichern ----------
+// Seitenbilder sind reines Schwarz-Weiß: als 1-Bit-PNG brauchen sie etwa ein Viertel des Platzes.
+
+export async function encodeBinaryPng({ gray, width, height }) {
+  if (typeof CompressionStream === 'undefined') return null;
+  const stride = Math.ceil(width / 8) + 1;
+  const raw = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * stride; // Filterbyte 0
+    const src = y * width;
+    for (let x = 0; x < width; x++) if (gray[src + x] >= 128) raw[row + 1 + (x >> 3)] |= 0x80 >> (x & 7);
+  }
+  const zlib = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+  const chunk = (type, data) => {
+    const out = new Uint8Array(12 + data.length);
+    const v = new DataView(out.buffer);
+    v.setUint32(0, data.length);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    v.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    return out;
+  };
+  const ihdr = new Uint8Array(13);
+  const hv = new DataView(ihdr.buffer);
+  hv.setUint32(0, width); hv.setUint32(4, height);
+  ihdr[8] = 1; ihdr[9] = 0; // 1 Bit, Graustufen
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  return new Blob([sig, chunk('IHDR', ihdr), chunk('IDAT', zlib), chunk('IEND', new Uint8Array(0))], { type: 'image/png' });
+}
+
+// Vorhandenes Seitenbild nachträglich verkleinern (null, wenn es nichts bringt)
+export async function shrinkImage(blob) {
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas');
+  c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(bmp, 0, 0);
+  if (bmp.close) bmp.close();
+  const d = ctx.getImageData(0, 0, c.width, c.height).data;
+  const gray = new Uint8Array(c.width * c.height);
+  for (let i = 0, j = 0; i < gray.length; i++, j += 4) gray[i] = d[j];
+  const out = await encodeBinaryPng({ gray, width: c.width, height: c.height });
+  releaseCanvas(c);
+  return out && out.size < blob.size * 0.8 ? out : null;
 }

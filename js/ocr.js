@@ -36,6 +36,7 @@ window.addEventListener('pagehide', () => markBusy(false));
 
 let poolPromise = null;
 let running = false;
+export const isBusy = () => running || tasks.length > 0 || jobs.size > 0;
 const listeners = new Set();
 
 export function onUpdate(fn) {

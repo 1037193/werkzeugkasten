@@ -25,6 +25,8 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 - Jedes Wort antippen zum Korrigieren; bestätigte Wörter grün, geänderte blau
 - „Text + Seitenbild“: Seitenbild bleibt über dem Text stehen und folgt der Leseposition (auch beim Bearbeiten)
 - Markierungen bleiben beim freien Bearbeiten erhalten
+- Seitenbilder als 1-Bit-PNG (ca. 90 KB statt 400 KB pro Seite); ältere werden automatisch verkleinert
+- Speicher freigeben: Bilder geprüfter Seiten, alle Bilder eines Buchs oder einzelner Seiten löschen (Text bleibt)
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau

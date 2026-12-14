@@ -10,10 +10,10 @@ import { runSelfTest, isStandalone } from './selftest.js';
 import {
   loadImage, rotateCanvas, detectCorners, detectSpread, warpPage, preparePage,
   sharpness, SHARPNESS_MIN,
-  grayToCanvas, canvasToBlob, releaseCanvas,
+  grayToCanvas, canvasToBlob, releaseCanvas, encodeBinaryPng, shrinkImage,
 } from './image.js';
 
-export const APP_VERSION = '1.7.0';
+export const APP_VERSION = '1.8.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -40,6 +40,28 @@ if (window.visualViewport) {
 async function remodernize(ocrResult, book) {
   if (settings.spell) await spell.ready().catch((e) => logError('wortliste', e));
   return modernize(ocrResult, { flow: settings.flow, spell: settings.spell ? spell : null, learned: book ? learn.context(book) : null });
+}
+
+const mb = (bytes) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+
+// Ältere Seitenbilder einmalig platzsparend neu speichern (im Hintergrund, wenn nichts erkannt wird)
+async function shrinkStoredImages() {
+  if (typeof CompressionStream === 'undefined') return;
+  let saved = 0;
+  for (const p of await db.allPages()) {
+    if (!p.image || p.imgPacked || p.status !== 'done') continue;
+    while (ocr.isBusy && ocr.isBusy()) await new Promise((r) => setTimeout(r, 3000));
+    try {
+      const small = await shrinkImage(p.image);
+      const f = await db.getPage(p.id);
+      if (!f || !f.image) continue;
+      if (small) { saved += f.image.size - small.size; f.image = small; }
+      f.imgPacked = true;
+      await db.savePage(f);
+    } catch (e) { logError('bild', e); return; }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (saved > 1048576) toast(`Seitenbilder verkleinert – ${mb(saved)} Speicher frei`, 3500);
 }
 
 // ---------- Textpositionen (unsichere Wörter, Markierungen, Wortrahmen) ----------
@@ -660,7 +682,8 @@ async function viewBook(id) {
     // Text vorab zusammenstellen: Teilen/Kopieren muss direkt nach dem Tippen passieren (Safari)
     const allP = sortPages(await db.listPages(id));
     const text = await bookText(book, allP);
-    const imgBytes = allP.filter((p) => p.status === 'done' && p.image).reduce((s, p) => s + (p.image.size || 0), 0);
+    const withImg = allP.filter((p) => p.status === 'done' && p.image);
+    const imgBytes = withImg.reduce((s, p) => s + (p.image.size || 0), 0);
     const choice = await sheet(book.title, [
       { label: 'Ganzes Buch teilen (Notizen, Pages …)', value: 'share' },
       { label: 'Als Word-Datei für Pages (mit Überschriften)', value: 'docx' },
@@ -668,7 +691,7 @@ async function viewBook(id) {
       { label: 'Text kopieren', value: 'copy' },
       { label: settings.pageMarkers ? 'Seitenangaben im Export: an' : 'Seitenangaben im Export: aus', value: 'markers' },
       { label: `Gelernte Korrekturen (${learn.count(book)})`, value: 'learned' },
-      ...(imgBytes ? [{ label: `Seitenbilder löschen (${(imgBytes / 1048576).toFixed(1)} MB)`, value: 'dropImages' }] : []),
+      ...(imgBytes ? [{ label: `Speicher freigeben (Seitenbilder: ${mb(imgBytes)})`, value: 'dropImages' }] : []),
       { label: 'Umbenennen', value: 'rename' },
       { label: 'Buch löschen', value: 'delete', danger: true },
     ]);
@@ -680,10 +703,19 @@ async function viewBook(id) {
     }
     if (choice === 'learned') { location.hash = `#/learned/${id}`; return; }
     if (choice === 'dropImages') {
-      if (!(await ask({ title: 'Seitenbilder löschen?', message: 'Der Text bleibt erhalten. Danach gibt es beim Korrigieren keinen Bildausschnitt mehr, und die Seiten können nicht neu erkannt werden.',
+      const checked = withImg.filter(isChecked);
+      const cBytes = checked.reduce((s, p) => s + (p.image.size || 0), 0);
+      const which = await sheet(`Seitenbilder: ${withImg.length} ${withImg.length === 1 ? 'Seite' : 'Seiten'}, ${mb(imgBytes)}`, [
+        ...(checked.length ? [{ label: `Bilder geprüfter Seiten löschen (${checked.length} · ${mb(cBytes)})`, value: 'checked' }] : []),
+        { label: `Alle Seitenbilder löschen (${mb(imgBytes)})`, value: 'all', danger: true },
+      ]);
+      if (!which) return;
+      const list = which === 'checked' ? checked : withImg;
+      if (!(await ask({ title: which === 'checked' ? 'Bilder geprüfter Seiten löschen?' : 'Alle Seitenbilder löschen?',
+        message: `${list.length} ${list.length === 1 ? 'Bild' : 'Bilder'}, ${mb(list.reduce((s, p) => s + (p.image.size || 0), 0))}. Der Text bleibt erhalten. Ohne Bild gibt es keinen Bildausschnitt und kein Seitenbild mehr, und die Seite kann nicht neu erkannt werden.`,
         buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] }))) return;
-      for (const p of allP) if (p.status === 'done' && p.image) { delete p.image; await db.savePage(p); }
-      toast('Seitenbilder gelöscht');
+      for (const p of list) { const f = await db.getPage(p.id); if (f && f.image) { delete f.image; await db.savePage(f); } }
+      toast(`${list.length} ${list.length === 1 ? 'Seitenbild' : 'Seitenbilder'} gelöscht`);
       return;
     }
     if (choice === 'rename') {
@@ -713,13 +745,16 @@ async function viewBook(id) {
 // ---------- Seite speichern (aus Zuschneiden und Serienmodus) ----------
 async function storeScan(bookId, warped) {
   const { bin, regions } = preparePage(warped, ocr.WORKERS, { dewarp });
-  const c = grayToCanvas(bin);
-  const blob = await canvasToBlob(c, 'image/png');
-  releaseCanvas(c);
+  let blob = await encodeBinaryPng(bin).catch((e) => { logError('bild', e); return null; });
+  if (!blob) {
+    const c = grayToCanvas(bin);
+    blob = await canvasToBlob(c, 'image/png');
+    releaseCanvas(c);
+  }
   const order = await db.nextOrder(bookId);
   await db.savePage({
     id: db.uid(), bookId, order, label: '', status: 'queued',
-    image: blob, regions, text: '', createdAt: Date.now(),
+    image: blob, imgPacked: blob.type === 'image/png' && blob.size > 0, regions, text: '', createdAt: Date.now(),
   });
   await db.touchBook(bookId);
 }
@@ -1570,6 +1605,7 @@ async function viewPage(id, params) {
     if (page.ocr) items.push({ label: page.edited ? 'Änderungen verwerfen (neu umwandeln)' : 'Neu umwandeln', value: 'redo' });
     if (page.image && page.status === 'done') items.push({ label: 'Text neu erkennen (aus Seitenbild)', value: 'reocr' });
     items.push({ label: 'Text kopieren', value: 'copy' });
+    if (page.image && page.status === 'done') items.push({ label: `Nur Seitenbild löschen (${mb(page.image.size || 0)})`, value: 'dropImage' });
     items.push({ label: 'Seite löschen', value: 'delete', danger: true });
     const c = await sheet(pageName(page), items);
     if (!c) return;
@@ -1594,6 +1630,13 @@ async function viewPage(id, params) {
       renderRead();
     } else if (c === 'copy') {
       copyText(page.text || '');
+    } else if (c === 'dropImage') {
+      if (!(await ask({ title: 'Seitenbild löschen?', message: 'Der Text bleibt erhalten. Danach gibt es für diese Seite keinen Bildausschnitt und kein Seitenbild mehr.',
+        buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] }))) return;
+      delete page.image;
+      await db.savePage(page);
+      toast('Seitenbild gelöscht');
+      route();
     } else if (c === 'delete') {
       if (await ask({ title: `${pageName(page)} löschen?`, buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] })) {
         await db.deletePage(id);
@@ -1928,6 +1971,7 @@ ocr.onUpdate(async (ev) => {
 });
 window.addEventListener('hashchange', route);
 route();
+setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000);
 ocr.resume();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
