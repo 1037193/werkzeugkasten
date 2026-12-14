@@ -13,7 +13,7 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas, encodeBinaryPng, shrinkImage,
 } from './image.js';
 
-export const APP_VERSION = '1.8.0';
+export const APP_VERSION = '1.9.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -24,6 +24,20 @@ const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: f
 function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); applyTextSize(); }
 function applyTextSize() { document.documentElement.style.setProperty('--text-size', `${settings.textSize}px`); }
 applyTextSize();
+// Solange ein Fenster offen ist, scrollt der Hintergrund nicht mit
+let lockedY = null;
+new MutationObserver(() => {
+  const open = !!document.querySelector('body > .dialog-wrap, body > .sheet-wrap, body > .busy');
+  if (open && lockedY == null) {
+    lockedY = window.scrollY;
+    Object.assign(document.body.style, { position: 'fixed', top: `-${lockedY}px`, left: '0', right: '0' });
+  } else if (!open && lockedY != null) {
+    Object.assign(document.body.style, { position: '', top: '', left: '', right: '' });
+    window.scrollTo(0, lockedY);
+    lockedY = null;
+  }
+}).observe(document.body, { childList: true });
+
 // Sichtbarer Bereich (ohne Tastatur): Dialoge bleiben darin, nichts verschwindet hinter der Tastatur
 if (window.visualViewport) {
   const vv = window.visualViewport;
@@ -57,7 +71,7 @@ async function shrinkStoredImages() {
       if (!f || !f.image) continue;
       if (small) { saved += f.image.size - small.size; f.image = small; }
       f.imgPacked = true;
-      await db.savePage(f);
+      await db.savePage(f, { keepTime: true });
     } catch (e) { logError('bild', e); return; }
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -345,7 +359,7 @@ function pageName(p) {
 
 // Sortierung nach gedruckter Seitenzahl. Seiten ohne Zahl folgen der Seite, die davor gescannt wurde.
 function sortPages(pages) {
-  const byScan = [...pages].sort((a, b) => a.order - b.order);
+  const byScan = pages.filter((p) => !p.betterOf).sort((a, b) => a.order - b.order);
   const key = new Map();
   let last = 0;
   byScan.forEach((p, i) => {
@@ -522,6 +536,7 @@ function highlight(text, { uncertain = [], marks = [], query = '', headings = []
 async function viewHome() {
   const last = localStorage.getItem('lastBook');
   const lastBook = last ? await db.getBook(last) : null;
+  const reminder = await backupReminder();
   const main = layout({
     title: 'Werkzeugkasten',
     actions: '<a class="bar-btn" href="#/settings" aria-label="Einstellungen">⚙︎</a>',
@@ -533,6 +548,7 @@ async function viewHome() {
       ${ocr.recoveredFromCrash ? `<div class="notice">Die App wurde während der Texterkennung von iOS beendet
         (vermutlich Speichermangel). Zur Sicherheit wird jetzt nur noch ein Rechenkern genutzt – einstellbar unter ⚙︎.
         Unterbrochene Seiten werden automatisch fortgesetzt.</div>` : ''}
+      ${reminder}
       ${lastBook ? `<a class="btn primary block continue" href="#/book/${lastBook.id}">📖 Weiter mit „${esc(lastBook.title)}“</a>` : ''}
       <div class="tiles">
         <a class="tile" href="#/scanner">
@@ -547,6 +563,7 @@ async function viewHome() {
         </div>
       </div>`,
   });
+  wireBackupReminder(main);
   return main;
 }
 
@@ -555,15 +572,13 @@ async function viewScanner() {
   const pages = await db.allPages();
   const count = {};
   for (const p of pages) count[p.bookId] = (count[p.bookId] || 0) + 1;
-  const lastBackup = Number(localStorage.getItem('lastBackup') || 0);
-  const newSince = pages.filter((p) => p.status === 'done' && (p.updatedAt || 0) > lastBackup).length;
-  const remind = newSince >= 20 && Date.now() - lastBackup > 14 * 86400000;
+  const reminder = await backupReminder();
   const main = layout({
     title: 'Fraktur-Scanner',
     back: '#/',
     actions: '<a class="bar-btn" href="#/search" aria-label="Suchen">⌕</a>',
     body: `
-      ${remind ? `<a class="notice" href="#/settings">💾 ${newSince} Seiten sind noch nicht gesichert${lastBackup ? ` (letzte Sicherung ${new Date(lastBackup).toLocaleDateString('de-DE')})` : ''}. Jetzt Sicherung erstellen ›</a>` : ''}
+      ${reminder}
       <button class="btn primary block" data-action="new-book">＋ Neues Buch</button>
       ${books.length ? `<ul class="list">${books.map((b) => `
         <li><a href="#/book/${b.id}">
@@ -572,6 +587,7 @@ async function viewScanner() {
         </a></li>`).join('')}</ul>`
         : '<p class="empty">Noch keine Bücher. Lege ein Buch an und fotografiere die erste Seite.</p>'}`,
   });
+  wireBackupReminder(main);
   main.querySelector('[data-action="new-book"]').onclick = async () => {
     const r = await ask({ title: 'Neues Buch', message: 'Wie heißt das Buch?', input: { placeholder: 'z. B. Kochbuch der Großmutter' },
       buttons: [CANCEL, { label: 'Anlegen', value: 'ok', primary: true }] });
@@ -742,8 +758,136 @@ async function viewBook(id) {
   };
 }
 
+// ---------- Fehlerprotokoll ----------
+function viewLog() {
+  const log = readLog();
+  const text = log.length
+    ? log.map((l) => `${l.t} [${l.where}] ${l.msg}${l.stack ? '\n   ' + l.stack : ''}`).join('\n\n')
+    : 'Keine Fehler protokolliert.';
+  const main = layout({ title: 'Fehlerprotokoll', back: '#/settings', body: `
+    <div class="btn-row"><button class="btn" data-action="copy">Kopieren</button><button class="btn" data-action="clear">Leeren</button></div>
+    <pre class="log-text">${esc(text)}</pre>` });
+  main.querySelector('[data-action="copy"]').onclick = () => copyText(`Werkzeugkasten ${APP_VERSION}\n${navigator.userAgent}\n\n${text}`);
+  main.querySelector('[data-action="clear"]').onclick = () => { clearLog(); route(); };
+}
+
+// ---------- Datensicherung ----------
+// Sicherung als Datei (Text, Erkennungsdaten, Gelerntes – ohne Seitenbilder) über das Teilen-Menü speichern
+async function runBackup() {
+  const data = await db.exportAll();
+  const name = `Werkzeugkasten-Sicherung-${new Date().toISOString().slice(0, 10)}.json`;
+  const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: name });
+      localStorage.setItem('lastBackup', String(Date.now()));
+      toast('Sicherung erstellt');
+    } catch (e) {
+      if (e && e.name === 'NotAllowedError') {
+        // Safari: zu lange seit dem Tippen – mit einem zweiten Tippen erneut versuchen
+        if (await sheet('Sicherung ist bereit', [{ label: 'Sicherung teilen / speichern', value: 'go' }])) {
+          try { await navigator.share({ files: [file], title: name }); localStorage.setItem('lastBackup', String(Date.now())); toast('Sicherung erstellt'); } catch (e2) { if (e2.name !== 'AbortError') logError('backup', e2); }
+        }
+      } else if (e && e.name !== 'AbortError') { logError('backup', e); ask({ title: 'Sicherung fehlgeschlagen', message: String(e.message || e) }); }
+    }
+  } else {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file); a.download = name; a.click();
+    localStorage.setItem('lastBackup', String(Date.now()));
+  }
+}
+
+// Erinnerung, wenn ungesicherte Seiten zusammenkommen
+async function backupReminder() {
+  const pages = (await db.allPages()).filter((p) => p.status === 'done' && !p.betterOf);
+  if (!pages.length) return '';
+  const last = Number(localStorage.getItem('lastBackup') || 0);
+  if (Number(localStorage.getItem('backupSnooze') || 0) > Date.now()) return '';
+  const fresh = pages.filter((p) => (p.updatedAt || 0) > last).length;
+  const days = last ? Math.floor((Date.now() - last) / 86400000) : 0;
+  const due = last ? fresh > 0 && (days >= 14 || fresh >= 50) : pages.length >= 10;
+  if (!due) return '';
+  return `<div class="notice backup-note" data-role="backup-note">
+    <b>💾 Sicherung empfohlen</b><br>
+    ${fresh} ${fresh === 1 ? 'Seite ist' : 'Seiten sind'} noch nicht gesichert${last ? ` – letzte Sicherung vor ${days} ${days === 1 ? 'Tag' : 'Tagen'}` : ' – es gibt noch keine Sicherung'}.
+    Die Daten liegen nur auf diesem iPhone.
+    <div class="btn-row"><button class="btn" data-action="backup-later">Später</button><button class="btn primary" data-action="backup-now">Jetzt sichern</button></div>
+  </div>`;
+}
+function wireBackupReminder(main) {
+  const note = main.querySelector('[data-role="backup-note"]');
+  if (!note) return;
+  note.querySelector('[data-action="backup-now"]').onclick = async () => { await runBackup(); route(); };
+  note.querySelector('[data-action="backup-later"]').onclick = () => { localStorage.setItem('backupSnooze', String(Date.now() + 3 * 86400000)); note.remove(); };
+}
+
+// ---------- Mehrere Fotos einer Seite: das bessere Ergebnis behalten ----------
+const unsureOf = (p) => (p.uncertain || []).length;
+// Bewertung: sicher erkannte Wörter zählen, unsichere doppelt abziehen
+function pageScore(p) {
+  const words = (p.text || '').split(/\s+/).filter(Boolean).length;
+  return words - 3 * unsureOf(p);
+}
+
+// Ergebnis von „neu“ in die Seite „alt“ übernehmen (Seite, Position und Seitenzahl bleiben)
+async function adoptResult(oldP, newP) {
+  const before = { ...oldP };
+  for (const k of ['ocr', 'text', 'uncertain', 'headings', 'wmap', 'image', 'imgPacked', 'regions', 'ms']) {
+    if (newP[k] === undefined) delete oldP[k]; else oldP[k] = newP[k];
+  }
+  Object.assign(oldP, { marks: [], edited: false, status: 'done' });
+  if (!oldP.label && newP.label) oldP.label = newP.label;
+  delete oldP.betterOf;
+  await db.savePage(oldP);
+  await db.deletePage(newP.id);
+  bitmaps.delete(oldP.id);
+  return async () => { await db.savePage(before); await db.savePage(newP); bitmaps.delete(oldP.id); };
+}
+
+// Neues Foto (newP) gegen vorhandene Seite (oldP) abwägen
+async function keepBetter(newP, oldP) {
+  const a = pageScore(newP), b = pageScore(oldP);
+  const rerender = () => { if (location.hash.includes(oldP.id) || location.hash.startsWith('#/book/')) route(); };
+  if (a <= b) {
+    await db.deletePage(newP.id);
+    toast(`Bisheriges Ergebnis ist besser (${unsureOf(oldP)} statt ${unsureOf(newP)} unsichere Stellen) – bleibt.`, 3500);
+    rerender();
+    return false;
+  }
+  if (oldP.edited || (oldP.marks || []).length) {
+    const ok = await ask({ title: 'Neues Foto ist besser',
+      message: `${unsureOf(newP)} statt ${unsureOf(oldP)} unsichere Stellen. Übernehmen? Deine Korrekturen auf dieser Seite gehen dabei verloren.`,
+      buttons: [{ label: 'Bisheriges behalten', value: false }, { label: 'Übernehmen', value: true, primary: true }] });
+    if (!ok) { await db.deletePage(newP.id); rerender(); return false; }
+  }
+  const nu = unsureOf(newP), ou = unsureOf(oldP);
+  const undo = await adoptResult(oldP, newP);
+  undoToast(`Neues Foto übernommen: ${nu} statt ${ou} unsichere Stellen`, async () => { await undo(); route(); });
+  rerender();
+  return true;
+}
+
+// Zweitfoto fertig erkannt -> entscheiden
+async function resolveCandidate(cand) {
+  const target = await db.getPage(cand.betterOf);
+  if (!target) { delete cand.betterOf; await db.savePage(cand); return; }
+  if (cand.status === 'error') { await db.deletePage(cand.id); toast('Das zweite Foto konnte nicht erkannt werden.'); return; }
+  await keepBetter(cand, target);
+}
+
+// Noch ein Foto einer Seite aufnehmen
+async function anotherPhoto(page) {
+  const how = await sheet('Noch ein Foto dieser Seite – das bessere Ergebnis wird behalten', [
+    { label: '📷 Foto aufnehmen', value: 'camera' },
+    { label: '🖼 Aus Fotos wählen', value: 'library' },
+  ]);
+  if (!how) return;
+  const files = await pickFiles({ camera: how === 'camera' });
+  if (files.length) startCrop(page.bookId, files.slice(0, 1), false, { betterOf: page.id, returnTo: `#/page/${page.id}` });
+}
+
 // ---------- Seite speichern (aus Zuschneiden und Serienmodus) ----------
-async function storeScan(bookId, warped) {
+async function storeScan(bookId, warped, { betterOf = null } = {}) {
   const { bin, regions } = preparePage(warped, ocr.WORKERS, { dewarp });
   let blob = await encodeBinaryPng(bin).catch((e) => { logError('bild', e); return null; });
   if (!blob) {
@@ -755,6 +899,7 @@ async function storeScan(bookId, warped) {
   await db.savePage({
     id: db.uid(), bookId, order, label: '', status: 'queued',
     image: blob, imgPacked: blob.type === 'image/png' && blob.size > 0, regions, text: '', createdAt: Date.now(),
+    ...(betterOf ? { betterOf } : {}),
   });
   await db.touchBook(bookId);
 }
@@ -772,8 +917,8 @@ function quadOk(q) {
 // ---------- Zuschneiden ----------
 let cropState = null;
 
-function startCrop(bookId, files, fromCamera) {
-  cropState = { bookId, files, index: 0, fromCamera, added: 0 };
+function startCrop(bookId, files, fromCamera, extra = {}) {
+  cropState = { bookId, files, index: 0, fromCamera, added: 0, ...extra };
   if (location.hash === '#/crop') route(); else location.hash = '#/crop';
 }
 
@@ -783,7 +928,7 @@ async function viewCrop() {
   const file = st.files[st.index];
   const total = st.files.length;
   const main = layout({
-    title: total > 1 ? `Seite zuschneiden (${st.index + 1}/${total})` : 'Seite zuschneiden',
+    title: st.betterOf ? 'Zweites Foto zuschneiden' : total > 1 ? `Seite zuschneiden (${st.index + 1}/${total})` : 'Seite zuschneiden',
     back: st.returnTo || `#/book/${st.bookId}`,
     cls: 'crop',
     body: `
@@ -795,7 +940,7 @@ async function viewCrop() {
       <p class="hint" data-role="hint">Ziehe die Ecken auf die Ecken der Buchseite.</p>
       <div class="btn-row crop-tools">
         <button class="btn" data-action="rotate">↻ Drehen</button>
-        <button class="btn" data-action="spread">📖 Doppelseite</button>
+        <button class="btn" data-action="spread"${st.betterOf ? ' hidden' : ''}>📖 Doppelseite</button>
         <button class="btn" data-action="auto">Automatisch</button>
         <button class="btn" data-action="full">Ganzes Bild</button>
       </div>
@@ -820,7 +965,7 @@ async function viewCrop() {
   done();
   // Doppelseiten-Modus wird pro Buch gemerkt
   const spreadKey = `spread:${st.bookId}`;
-  let spread = localStorage.getItem(spreadKey) === '1';
+  let spread = !st.betterOf && localStorage.getItem(spreadKey) === '1';
   const detect = () => (spread ? detectSpread(source) : [detectCorners(source)]);
   let quads = detect();
 
@@ -948,7 +1093,7 @@ async function viewCrop() {
     ocr.kick();
   }
   async function storeOne(warped) {
-    await storeScan(st.bookId, warped);
+    await storeScan(st.bookId, warped, { betterOf: st.betterOf || null });
     st.added++;
   }
 
@@ -1604,6 +1749,7 @@ async function viewPage(id, params) {
     ];
     if (page.ocr) items.push({ label: page.edited ? 'Änderungen verwerfen (neu umwandeln)' : 'Neu umwandeln', value: 'redo' });
     if (page.image && page.status === 'done') items.push({ label: 'Text neu erkennen (aus Seitenbild)', value: 'reocr' });
+    if (page.status === 'done') items.push({ label: 'Noch ein Foto dieser Seite (besseres behalten)', value: 'another' });
     items.push({ label: 'Text kopieren', value: 'copy' });
     if (page.image && page.status === 'done') items.push({ label: `Nur Seitenbild löschen (${mb(page.image.size || 0)})`, value: 'dropImage' });
     items.push({ label: 'Seite löschen', value: 'delete', danger: true });
@@ -1630,6 +1776,8 @@ async function viewPage(id, params) {
       renderRead();
     } else if (c === 'copy') {
       copyText(page.text || '');
+    } else if (c === 'another') {
+      anotherPhoto(page);
     } else if (c === 'dropImage') {
       if (!(await ask({ title: 'Seitenbild löschen?', message: 'Der Text bleibt erhalten. Danach gibt es für diese Seite keinen Bildausschnitt und kein Seitenbild mehr.',
         buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] }))) return;
@@ -1861,7 +2009,7 @@ async function viewSettings() {
       { label: 'Protokoll leeren', value: 'clear', danger: true },
     ]);
     if (choice === 'copy') copyText(`Werkzeugkasten ${APP_VERSION}\n${navigator.userAgent}\n\n${text}`);
-    else if (choice === 'show') showTextFallback(text, 'Fehlerprotokoll');
+    else if (choice === 'show') location.hash = '#/log';
     else if (choice === 'clear') { clearLog(); route(); }
   };
   main.querySelectorAll('[data-set]').forEach((el) => {
@@ -1881,28 +2029,7 @@ async function viewSettings() {
     stop();
     toast(`${n} Seiten neu umgewandelt`);
   };
-  main.querySelector('[data-action="backup"]').onclick = async () => {
-    const data = await db.exportAll();
-    const name = `Werkzeugkasten-Sicherung-${new Date().toISOString().slice(0, 10)}.json`;
-    const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: name });
-        localStorage.setItem('lastBackup', String(Date.now()));
-        toast('Sicherung erstellt');
-      } catch (e) {
-        if (e && e.name === 'NotAllowedError') {
-          // Safari: zu lange seit dem Tippen – mit einem zweiten Tippen erneut versuchen
-          if (await sheet('Sicherung ist bereit', [{ label: 'Sicherung teilen / speichern', value: 'go' }])) {
-            try { await navigator.share({ files: [file], title: name }); localStorage.setItem('lastBackup', String(Date.now())); toast('Sicherung erstellt'); } catch (e2) { if (e2.name !== 'AbortError') logError('backup', e2); }
-          }
-        } else if (e && e.name !== 'AbortError') { logError('backup', e); ask({ title: 'Sicherung fehlgeschlagen', message: String(e.message || e) }); }
-      }
-    } else {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(file); a.download = name; a.click();
-    }
-  };
+  main.querySelector('[data-action="backup"]').onclick = async () => { await runBackup(); route(); };
   main.querySelector('[data-action="restore"]').onclick = () => {
     const input = document.createElement('input');
     input.type = 'file';
@@ -1941,6 +2068,7 @@ async function route() {
       case 'next': return await viewNext();
       case 'search': return await viewSearch(params);
       case 'settings': return await viewSettings();
+      case 'log': return viewLog();
       case 'learned': return await viewLearned(parts[1]);
       case 'review': return await viewReview(parts[1], params);
       case 'camera': return await viewCamera(parts[1]);
@@ -1957,10 +2085,15 @@ installGlobalHandlers();
 
 // Doppelt fotografierte Seite sofort melden
 ocr.onUpdate(async (ev) => {
-  if (ev.type !== 'done' || !ev.duplicateOf) return;
+  if (ev.type !== 'done') return;
   const p = await db.getPage(ev.pageId);
   if (!p) return;
+  if (p.betterOf) { resolveCandidate(p).catch((e) => logError('zweitfoto', e)); return; }
+  if (!ev.duplicateOf) return;
+  const old = await db.getPage(ev.duplicateOf);
+  if (!old || old.betterOf) return;
   actionToast(`Seite ${ev.label} gibt es schon`, [
+    { label: 'Besseres behalten', run: () => keepBetter(p, old).catch((e) => logError('zweitfoto', e)) },
     { label: 'Neue löschen', run: async () => {
       await db.deletePage(p.id);
       undoToast(`Doppelte Seite ${ev.label} gelöscht`, async () => { await db.savePage(p); route(); });
@@ -1972,6 +2105,9 @@ ocr.onUpdate(async (ev) => {
 window.addEventListener('hashchange', route);
 route();
 setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000);
+setTimeout(async () => {
+  for (const p of await db.allPages()) if (p.betterOf && (p.status === 'done' || p.status === 'error')) await resolveCandidate(p).catch((e) => logError('zweitfoto', e));
+}, 2500);
 ocr.resume();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
@@ -1989,4 +2125,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 
 // Für automatische Tests
-window.__app = { db, ocr, settings };
+window.__app = { db, ocr, settings, logError };

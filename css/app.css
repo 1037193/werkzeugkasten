@@ -287,3 +287,8 @@ mark.fixed { background: var(--fix-mark); }
 .bar-btn[hidden] { display: none; }
 .page-view.editing { padding-bottom: 50vh; }
 .editor { overflow: hidden; resize: none; min-height: 40vh; }
+
+[hidden] { display: none !important; }
+.dialog-wrap, .sheet-wrap { overscroll-behavior: contain; }
+.log-text { white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, Menlo, monospace; background: var(--card); padding: 14px; border-radius: var(--radius); }
+.backup-note .btn-row { margin: 10px 0 0; }

@@ -27,6 +27,8 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 - Markierungen bleiben beim freien Bearbeiten erhalten
 - Seitenbilder als 1-Bit-PNG (ca. 90 KB statt 400 KB pro Seite); ältere werden automatisch verkleinert
 - Speicher freigeben: Bilder geprüfter Seiten, alle Bilder eines Buchs oder einzelner Seiten löschen (Text bleibt)
+- Erinnerung an die Datensicherung mit „Jetzt sichern“ direkt auf der Startseite
+- Noch ein Foto einer Seite: die App vergleicht und behält das bessere Ergebnis (auch bei doppelt gescannten Seiten)
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau

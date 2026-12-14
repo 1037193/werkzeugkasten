@@ -91,8 +91,8 @@ export async function getPage(id) {
   return wrap((await store('pages')).get(id));
 }
 
-export async function savePage(page) {
-  page.updatedAt = Date.now();
+export async function savePage(page, { keepTime = false } = {}) {
+  if (!keepTime || !page.updatedAt) page.updatedAt = Date.now();
   await wrap((await store('pages', 'readwrite')).put(page));
   return page;
 }
