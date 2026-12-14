@@ -210,3 +210,41 @@ mark.hit { background: var(--hit); }
 .toast.undo button { border: 0; background: none; color: #ffcf7a; font: inherit; font-weight: 600; padding: 4px 0; }
 .list li.swipe .swipe-del { visibility: hidden; }
 .list li.swipe.swiping .swipe-del, .list li.swipe.swiped .swipe-del { visibility: visible; }
+
+/* Bildausschnitt im Korrekturdialog */
+.dialog .word-crop { display: block; width: 100%; height: auto; max-height: 40vh; object-fit: contain; border-radius: 8px; margin: 4px 0 10px; background: #fff; border: 0.5px solid var(--line); }
+.progress { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 8px 0 12px; }
+.progress span { display: block; height: 100%; background: var(--accent); }
+.big-check { font-size: 56px; margin: 10px 0 0; color: #34c759; }
+.badge.open { background: #fff3c4; color: #7a5b00; }
+.review-btn { margin: 10px 0; text-align: center; }
+.gaps small { color: var(--muted); }
+.gaps .progress { margin: 8px 0 2px; }
+.toast.action { flex-wrap: wrap; justify-content: center; border-radius: 18px; }
+.text strong.hd { display: inline-block; font-size: 1.15em; margin: 4px 0; }
+.quad-label { fill: #fff; stroke: rgba(0,0,0,.6); stroke-width: 3px; paint-order: stroke; font: 700 28px -apple-system, sans-serif; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.crop-tools .btn.active { background: var(--accent); color: var(--accent-text); }
+
+/* Serienmodus */
+.cam { position: fixed; inset: 0; background: #000; color: #fff; z-index: 50; }
+.cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.cam-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cam-overlay polygon { stroke-width: 3; }
+.cam-overlay .live-ok { fill: rgba(52, 199, 89, .15); stroke: #34c759; }
+.cam-overlay .live-bad { fill: rgba(255, 179, 71, .10); stroke: #ffb347; stroke-dasharray: 10 8; }
+.cam-top, .cam-bottom { position: absolute; left: 0; right: 0; display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; }
+.cam-top { top: 0; padding-top: calc(12px + env(safe-area-inset-top)); background: linear-gradient(rgba(0,0,0,.55), transparent); }
+.cam-bottom { bottom: 0; padding-bottom: calc(20px + env(safe-area-inset-bottom)); background: linear-gradient(transparent, rgba(0,0,0,.6)); }
+.cam-btn { background: rgba(0,0,0,.45); color: #fff; border: 0; border-radius: 999px; padding: 8px 14px; font: inherit; font-size: 15px; text-decoration: none; }
+.cam-btn.active { background: var(--accent); }
+.cam-count { font-weight: 600; text-shadow: 0 1px 3px #000; }
+.cam-hint { position: absolute; left: 16px; right: 16px; bottom: calc(120px + env(safe-area-inset-bottom)); text-align: center; font-size: 14px; text-shadow: 0 1px 3px #000; margin: 0; }
+.shutter { width: 76px; height: 76px; border-radius: 50%; border: 5px solid #fff; background: rgba(255,255,255,.85); box-shadow: 0 0 0 2px rgba(0,0,0,.3); }
+.shutter:active { transform: scale(.94); }
+.cam-thumb { width: 52px; height: 52px; border-radius: 8px; background: #222 center/cover; border: 2px solid #fff; }
+.cam-flash { position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity .3s; }
+.cam-flash.ok { background: rgba(52, 199, 89, .35); opacity: 1; transition: none; }
+.cam-flash.bad { background: rgba(255, 59, 48, .35); opacity: 1; transition: none; }
+
+/* In der Kamera Hinweise oben zeigen, damit der Auslöser frei bleibt */
+body.cam-open .toast { bottom: auto; top: calc(76px + env(safe-area-inset-top)); }

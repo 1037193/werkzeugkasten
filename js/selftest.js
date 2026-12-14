@@ -6,7 +6,7 @@ import { modernize } from './modernize.js';
 import { blocksToOcr, testWorker } from './ocr.js';
 
 const CRITICAL_FILES = [
-  'index.html', 'js/app.js', 'js/ocr.js', 'js/image.js', 'js/db.js', 'js/modernize.js', 'js/dewarp.js', 'js/spell.js', 'js/learn.js', 'data/woerter-de.txt',
+  'index.html', 'js/app.js', 'js/ocr.js', 'js/image.js', 'js/db.js', 'js/modernize.js', 'js/dewarp.js', 'js/spell.js', 'js/learn.js', 'js/docx.js', 'data/woerter-de.txt',
   'vendor/tesseract/tesseract.min.js', 'vendor/tesseract/worker.min.js',
   'vendor/tesseract/tesseract-core-simd-lstm.wasm.js', 'vendor/tesseract/lang/deu_latf.traineddata',
 ];

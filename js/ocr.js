@@ -77,19 +77,51 @@ export function warmUp() {
   getPool().catch((e) => console.warn('Texterkennung konnte nicht geladen werden', e));
 }
 
-export function blocksToOcr(blocks) {
+// Tesseract-Ergebnis → { paras: [{ lines: [{ words: [[text, conf, x0, y0, x1, y1]] }], heading? }] }
+// map rechnet Koordinaten des Ausschnitts in Koordinaten des gespeicherten Seitenbilds um.
+export function blocksToOcr(blocks, map = null) {
   const paras = [];
+  const box = (b) => {
+    if (!b) return [];
+    if (!map) return [b.x0, b.y0, b.x1, b.y1];
+    const f = (v, o) => Math.round(o + (v - map.pad) / map.k);
+    return [f(b.x0, map.left), f(b.y0, map.top), f(b.x1, map.left), f(b.y1, map.top)];
+  };
+  const lineHeights = [];
   for (const b of blocks || []) {
     for (const p of b.paragraphs || []) {
       const lines = [];
       for (const l of p.lines || []) {
-        const words = (l.words || []).map((w) => [w.text, Math.round(w.confidence)]);
-        if (words.length) lines.push({ words });
+        const words = (l.words || []).map((w) => [w.text, Math.round(w.confidence), ...box(w.bbox)]);
+        if (!words.length) continue;
+        const lb = box(l.bbox);
+        lines.push({ words, box: lb });
+        if (lb.length) lineHeights.push(lb[3] - lb[1]);
       }
       if (lines.length) paras.push({ lines });
     }
   }
+  markHeadings(paras, lineHeights, map);
   return { paras };
+}
+
+// Überschrift: Absatz aus einer kurzen Zeile, die mittig steht oder größer gedruckt ist
+function markHeadings(paras, heights, map) {
+  if (!map || heights.length < 4) return;
+  const med = heights.slice().sort((a, b) => a - b)[heights.length >> 1];
+  const L = map.left, R = map.left + map.width;
+  for (const p of paras) {
+    if (p.lines.length !== 1) continue;
+    const l = p.lines[0];
+    const text = l.words.map((w) => w[0]).join(' ');
+    if (!l.box.length || l.words.length > 6 || !/^\p{Lu}/u.test(text) || /[,;:]$/.test(text) || /\d{2,}/.test(text)) continue;
+    const conf = l.words.reduce((s, w) => s + w[1], 0) / l.words.length;
+    if (conf < 60) continue;
+    const gapL = l.box[0] - L, gapR = R - l.box[2], w = R - L;
+    const centered = gapL > w * 0.12 && gapR > w * 0.12 && Math.abs(gapL - gapR) < w * 0.2;
+    const big = l.box[3] - l.box[1] > med * 1.25;
+    if (centered || big) p.heading = true;
+  }
 }
 
 // ---------- Planung ----------
@@ -142,15 +174,23 @@ async function finish(job, error) {
     const settings = JSON.parse(localStorage.getItem('settings') || '{}');
     if (settings.spell !== false) await spell.ready().catch((e) => logError('wortliste', e));
     const book = await db.getBook(page.bookId);
-    const { text, uncertain } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
+    const { text, uncertain, headings } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
     Object.assign(page, { ocr, text, uncertain, edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
     if (number != null && !page.label) page.label = String(number);
-    delete page.image; // Foto wird nach der Erkennung nicht mehr gebraucht
+    // Seitenbild nur behalten, wenn gewünscht (für Bildausschnitt beim Korrigieren und neue Erkennung)
+    if (settings.keepImages === false) delete page.image;
+    page.headings = headings;
     delete page.error;
   }
   await db.savePage(page);
   await db.touchBook(page.bookId);
-  emit({ type: 'done', pageId: page.id, bookId: page.bookId, status: page.status });
+  // Gleiche Seitenzahl schon vorhanden? (z. B. versehentlich zweimal fotografiert)
+  let duplicateOf = null;
+  if (!error && page.label) {
+    const other = (await db.listPages(page.bookId)).find((p) => p.id !== page.id && p.label === page.label);
+    if (other) duplicateOf = other.id;
+  }
+  emit({ type: 'done', pageId: page.id, bookId: page.bookId, status: page.status, duplicateOf, label: page.label });
 }
 
 async function workerLoop(w) {
@@ -179,7 +219,9 @@ async function workerLoop(w) {
       }
       const { data } = await w.recognize(img, {}, { blocks: true, text: false });
       if (img !== job.canvas) { img.width = 0; img.height = 0; }
-      const paras = blocksToOcr(data.blocks).paras;
+      const r = task.rect || { left: 0, top: 0, width: job.canvas.width, height: job.canvas.height };
+      const map = { left: r.left, top: r.top, width: r.width, k: task.rect ? task.rect.scale || 1 : 1, pad: task.rect ? 24 : 0 };
+      const paras = blocksToOcr(data.blocks, map).paras;
       if (task.cont && paras.length) paras[0].cont = true;
       job.results[task.idx] = paras;
       job.remaining--;

@@ -30,7 +30,7 @@ function lineQuality(words) {
 }
 
 const endsWithBreak = (w) => w && w.t.length > 1 && HYPHENS.test(w.t);
-const joinWords = (a, b) => { a.t = a.t.replace(HYPHENS, '') + b.t; a.c = Math.min(a.c, b.c); };
+const joinWords = (a, b) => { a.t = a.t.replace(HYPHENS, '') + b.t; a.c = Math.min(a.c, b.c); a.bs = [...(a.bs || []), ...(b.bs || [])]; };
 
 export function modernize(ocr, { flow = true, spell = null, learned = null } = {}) {
   // paras: Liste von Absätzen; Absatz = Liste von Zeilen; Zeile = Liste von {t, c}
@@ -41,15 +41,18 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
     for (const line of para.lines || []) {
       const raw = (line.words || []).filter((w) => w[0] && w[0].trim());
       if (!raw.length || lineQuality(raw) < 30) continue; // reiner Zeichensalat
-      const words = raw.map(([t, c]) => ({ t: fixWord(t), c }))
+      const words = raw.map(([t, c, x0, y0, x1, y1]) => ({ t: fixWord(t), c, bs: x1 != null ? [[x0, y0, x1, y1]] : [] }))
         // einzelne Störzeichen (Flecken, Randmarken) weglassen, Gedankenstriche behalten
         .filter((w) => w.t && (/[\p{L}\d–]/u.test(w.t)));
       if (words.length) lines.push(words);
     }
     if (!lines.length) continue;
 
+    // Überschriften bleiben eigene Absätze
+    if (para.heading) { const h = lines.flat(); h.heading = true; paras.push(flow ? [h] : lines); paras[paras.length - 1].heading = true; continue; }
+
     // Fortsetzung eines Absatzes aus dem vorigen Streifen
-    if (para.cont && paras.length) {
+    if (para.cont && paras.length && !paras[paras.length - 1].heading) {
       const prevPara = paras[paras.length - 1];
       if (!flow) { prevPara.push(...lines); continue; }
       const prevLine = prevPara[prevPara.length - 1];
@@ -76,13 +79,14 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
       } else if (prev && first && /\p{L}[-=⸗]$/u.test(prev.t) && /^\p{Lu}/u.test(first.t)) {
         prev.t = prev.t.replace(/[-=⸗]$/, '-') + first.t;
         prev.c = Math.min(prev.c, first.c);
+        prev.bs = [...prev.bs, ...first.bs];
         words.shift();
       }
       out.push(...words);
     }
     // Absatz, der mitten im Wort getrennt wurde, mit dem vorigen verbinden
     const prevPara = paras[paras.length - 1];
-    if (prevPara && out.length) {
+    if (prevPara && !prevPara.heading && out.length) {
       const prevLine = prevPara[prevPara.length - 1];
       if (endsWithBreak(prevLine[prevLine.length - 1]) && /^\p{Ll}/u.test(out[0].t)) {
         joinWords(prevLine[prevLine.length - 1], out[0]);
@@ -136,15 +140,16 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
       words.forEach((w, wi) => {
         if (wi) text += ' ';
         if (w.c < UNCERTAIN_BELOW && /[\p{L}\d]/u.test(w.t)) {
-          const u = [text.length, text.length + w.t.length];
-          if (w.raw && w.raw !== w.t) u.push(w.raw);
+          const u = [text.length, text.length + w.t.length, w.raw && w.raw !== w.t ? w.raw : ''];
+          if (w.bs && w.bs.length) u.push(w.bs);
           uncertain.push(u);
         }
         text += w.t;
       });
     });
   });
-  return { text, uncertain, corrections };
+  const headings = paras.filter((p) => p.heading).map((lines) => lines.map((ws) => ws.map((w) => w.t).join(' ')).join('\n'));
+  return { text, uncertain, corrections, headings };
 }
 
 // ---------- Seitenzahl ----------

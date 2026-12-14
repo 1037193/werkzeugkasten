@@ -3,22 +3,23 @@ import * as ocr from './ocr.js';
 import * as dewarp from './dewarp.js';
 import * as spell from './spell.js';
 import * as learn from './learn.js';
+import { bookDocx } from './docx.js';
 import { modernize } from './modernize.js';
 import { installGlobalHandlers, logError, readLog, clearLog } from './log.js';
 import { runSelfTest, isStandalone } from './selftest.js';
 import {
-  loadImage, rotateCanvas, detectCorners, warpPage, preparePage,
+  loadImage, rotateCanvas, detectCorners, detectSpread, warpPage, preparePage,
   sharpness, SHARPNESS_MIN,
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.6.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Einstellungen ----------
-const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, spell: true, textSize: 18 },
+const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, spell: true, keepImages: true, liveCamera: true, textSize: 18 },
   JSON.parse(localStorage.getItem('settings') || '{}'));
 function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); applyTextSize(); }
 function applyTextSize() { document.documentElement.style.setProperty('--text-size', `${settings.textSize}px`); }
@@ -38,7 +39,7 @@ async function reapplyBook(book, exceptId, onlyWith = null) {
     if (onlyWith && !onlyWith.some((w) => learn.occurrences([p], w))) continue;
     const r = await remodernize(p.ocr, book);
     if (r.text === p.text && JSON.stringify(r.uncertain) === JSON.stringify(p.uncertain)) continue;
-    Object.assign(p, { text: r.text, uncertain: r.uncertain });
+    Object.assign(p, { text: r.text, uncertain: r.uncertain, headings: r.headings });
     await db.savePage(p);
     n++;
   }
@@ -125,8 +126,21 @@ function toast(msg, ms = 2200) {
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, ms);
 }
 
+// Hinweis mit Aktionsknöpfen
+function actionToast(msg, actions, ms = 8000) {
+  const t = document.createElement('div');
+  t.className = 'toast undo action';
+  t.innerHTML = `<span>${esc(msg)}</span>${actions.map((a, i) => `<button data-i="${i}">${esc(a.label)}</button>`).join('')}`;
+  document.body.appendChild(t);
+  setTimeout(() => t.classList.add('show'));
+  const hide = () => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
+  const timer = setTimeout(hide, ms);
+  t.querySelectorAll('button').forEach((b) => { b.onclick = () => { clearTimeout(timer); hide(); actions[Number(b.dataset.i)].run(); }; });
+}
+
 // Hinweis mit „Rückgängig“-Knopf
 function undoToast(msg, onUndo, ms = 5000) {
+  document.querySelectorAll('.toast.undo').forEach((x) => x.remove());
   const t = document.createElement('div');
   t.className = 'toast undo';
   t.innerHTML = `<span>${esc(msg)}</span><button>Rückgängig</button>`;
@@ -166,7 +180,7 @@ function sheet(title, items) {
 
 // Eigener Dialog mit klar beschrifteten Knöpfen (statt „OK/Abbrechen“ der Systemdialoge)
 // Ergebnis: Wert des gewählten Knopfs (bei Eingabefeld: { value, text }) oder null.
-function ask({ title, message = '', input = null, buttons = [{ label: 'OK', value: true, primary: true }] }) {
+function ask({ title, message = '', input = null, media = null, buttons = [{ label: 'OK', value: true, primary: true }] }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'dialog-wrap';
@@ -180,6 +194,7 @@ function ask({ title, message = '', input = null, buttons = [{ label: 'OK', valu
       </div></form>`;
     const form = el.querySelector('form');
     const field = el.querySelector('.dialog-input');
+    if (media) form.insertBefore(media, form.querySelector('h3') ? form.querySelector('h3').nextSibling : form.firstChild);
     const done = (b) => {
       el.remove();
       if (!b || b.value == null) return resolve(null);
@@ -267,9 +282,13 @@ function statusBadge(p, progress) {
     case 'queued': return '<span class="badge wait">Wartet</span>';
     case 'processing': return `<span class="badge run">Erkenne … ${progress != null ? Math.round(progress * 100) + ' %' : ''}</span>`;
     case 'error': return '<span class="badge err">Fehler</span>';
-    default: return p.edited ? '<span class="badge ok">Bearbeitet</span>' : '';
+    default: {
+      const open = (p.uncertain || []).length;
+      return open ? `<span class="badge open">${open} offen</span>` : '<span class="badge ok">✓ geprüft</span>';
+    }
   }
 }
+const isChecked = (p) => p.status === 'done' && !(p.uncertain || []).length;
 
 // Kopieren mit Ausweichlösung: Gelingt der direkte Zugriff auf die Zwischenablage nicht
 // (Safari erlaubt ihn nur unmittelbar nach einem Tippen), wird der Text markiert angezeigt.
@@ -295,10 +314,10 @@ function showTextFallback(text, hint) {
   ta.setSelectionRange(0, text.length);
 }
 
-async function share({ title, text, asFile }) {
+async function share({ title, text, asFile, blob = null, ext = 'txt' }) {
   try {
-    if (asFile) {
-      const file = new File([text], `${title.replace(/[\\/:*?"<>|]/g, '_')}.txt`, { type: 'text/plain' });
+    if (asFile || blob) {
+      const file = new File([blob || text], `${title.replace(/[\\/:*?"<>|]/g, '_')}.${ext}`, { type: blob ? blob.type : 'text/plain' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({ files: [file], title });
         return;
@@ -333,20 +352,47 @@ async function bookText(book, pages) {
   return parts.join('\n').trim() + '\n';
 }
 
-function highlight(text, { uncertain = [], query = '' } = {}) {
-  let html = '';
+// Bereiche der Überschriften im Text: Absatz, der genau einer erkannten Überschrift entspricht
+function headingRanges(text, headings = []) {
+  const out = [];
+  for (const h of headings || []) {
+    if (!h) continue;
+    let from = 0;
+    for (;;) {
+      const i = text.indexOf(h, from);
+      if (i < 0) break;
+      const end = i + h.length;
+      if ((i === 0 || text.slice(Math.max(0, i - 2), i) === '\n\n' || text[i - 1] === '\n') && (end === text.length || text[end] === '\n')) {
+        out.push([i, end]);
+        break;
+      }
+      from = i + 1;
+    }
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
+function highlight(text, { uncertain = [], query = '', headings = [] } = {}) {
+  // Einfüge-Ereignisse: Überschriften umschließen ggf. markierte Wörter
+  const ev = [];
+  for (const [a, b] of headingRanges(text, headings)) { ev.push([a, 1, '<strong class="hd">']); ev.push([b, -1, '</strong>']); }
   if (settings.markUncertain && uncertain.length && Array.isArray(uncertain[0])) {
     let pos = 0;
-    for (const [i, [a, b]] of uncertain.entries()) {
+    for (const [i, u] of uncertain.entries()) {
+      const [a, b] = u;
       if (a < pos || b > text.length) continue;
-      const raw = uncertain[i][2];
-      html += esc(text.slice(pos, a)) + `<mark class="unsure" data-u="${i}"${raw ? ` data-raw="${esc(raw)}"` : ''}>${esc(text.slice(a, b))}</mark>`;
+      const raw = u[2];
+      ev.push([a, 2, `<mark class="unsure" data-u="${i}"${raw ? ` data-raw="${esc(raw)}"` : ''}>`]);
+      ev.push([b, -2, '</mark>']);
       pos = b;
     }
-    html += esc(text.slice(pos));
-  } else {
-    html = esc(text);
   }
+  // Schließen vor Öffnen; außen (Überschrift) zuerst öffnen, zuletzt schließen
+  const rank = { '-2': 0, '-1': 1, 1: 2, 2: 3 };
+  ev.sort((x, y) => x[0] - y[0] || rank[x[1]] - rank[y[1]]);
+  let html = '', pos = 0;
+  for (const [at, , tag] of ev) { html += esc(text.slice(pos, at)) + tag; pos = at; }
+  html += esc(text.slice(pos));
   if (query) {
     const q = esc(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     html = html.replace(new RegExp(`(${q})(?![^<]*>)`, 'giu'), '<mark class="hit">$1</mark>');
@@ -433,6 +479,7 @@ async function viewBook(id) {
       </div>
       <div class="search-inline"><input type="search" placeholder="In diesem Buch suchen" data-role="filter"></div>
       <div data-role="gaps"></div>
+      <a class="btn block review-btn" data-role="review" hidden>🔍 Unsichere Stellen prüfen</a>
       <p class="queue-status" data-role="queue"></p>
       <ul class="list pages" data-role="pages"></ul>`,
   });
@@ -448,10 +495,20 @@ async function viewBook(id) {
     main.querySelector('[data-role="queue"]').innerHTML = waiting
       ? `<span class="spinner small"></span> ${waiting} ${waiting === 1 ? 'Seite wird' : 'Seiten werden'} erkannt – du kannst währenddessen weiterscannen.` : '';
     const g = pageGaps(pages);
-    $gaps.innerHTML = g.min != null ? `<div class="gaps">
-        <b>Seiten ${g.min}–${g.max}</b> · ${pages.length} gescannt
-        ${g.missing.length ? `<br>Es fehlen noch: ${esc(ranges(g.missing))}` : '<br>Keine Lücken ✓'}
+    const done = pages.filter((p) => p.status === 'done');
+    const checked = done.filter(isChecked).length;
+    const openSpots = done.reduce((s, p) => s + (p.uncertain || []).length, 0);
+    const $rev = main.querySelector('[data-role="review"]');
+    $rev.hidden = !openSpots;
+    $rev.href = `#/review/${id}`;
+    $rev.textContent = `🔍 ${openSpots} unsichere ${openSpots === 1 ? 'Stelle' : 'Stellen'} prüfen`;
+    const prog = done.length ? `<div class="progress" title="geprüft"><span style="width:${Math.round(100 * checked / done.length)}%"></span></div>
+        <small>${checked} von ${done.length} Seiten geprüft</small>` : '';
+    $gaps.innerHTML = g.min != null || done.length ? `<div class="gaps">
+        ${g.min != null ? `<b>Seiten ${g.min}–${g.max}</b> · ` : ''}${pages.length} gescannt
+        ${g.min == null ? '' : g.missing.length ? `<br>Es fehlen noch: ${esc(ranges(g.missing))}` : '<br>Keine Lücken ✓'}
         ${g.dupes.length ? `<br><span class="warn">Doppelt: ${esc(ranges(g.dupes))}</span>` : ''}
+        ${prog}
       </div>` : '';
     const q = norm($filter.value.trim());
     const shown = q ? pages.filter((p) => norm(p.text).includes(q)) : pages;
@@ -495,6 +552,7 @@ async function viewBook(id) {
   }));
 
   main.querySelector('[data-action="camera"]').onclick = async () => {
+    if (settings.liveCamera && liveCameraAvailable()) { location.hash = `#/camera/${id}`; return; }
     const files = await pickFiles({ camera: true });
     if (files.length) startCrop(id, files, true);
   };
@@ -504,13 +562,17 @@ async function viewBook(id) {
   };
   $app.querySelector('[data-action="menu"]').onclick = async () => {
     // Text vorab zusammenstellen: Teilen/Kopieren muss direkt nach dem Tippen passieren (Safari)
-    const text = await bookText(book, sortPages(await db.listPages(id)));
+    const allP = sortPages(await db.listPages(id));
+    const text = await bookText(book, allP);
+    const imgBytes = allP.filter((p) => p.status === 'done' && p.image).reduce((s, p) => s + (p.image.size || 0), 0);
     const choice = await sheet(book.title, [
       { label: 'Ganzes Buch teilen (Notizen, Pages …)', value: 'share' },
+      { label: 'Als Word-Datei für Pages (mit Überschriften)', value: 'docx' },
       { label: 'Als Textdatei teilen / sichern', value: 'file' },
       { label: 'Text kopieren', value: 'copy' },
       { label: settings.pageMarkers ? 'Seitenangaben im Export: an' : 'Seitenangaben im Export: aus', value: 'markers' },
       { label: `Gelernte Korrekturen (${learn.count(book)})`, value: 'learned' },
+      ...(imgBytes ? [{ label: `Seitenbilder löschen (${(imgBytes / 1048576).toFixed(1)} MB)`, value: 'dropImages' }] : []),
       { label: 'Umbenennen', value: 'rename' },
       { label: 'Buch löschen', value: 'delete', danger: true },
     ]);
@@ -521,6 +583,13 @@ async function viewBook(id) {
       return;
     }
     if (choice === 'learned') { location.hash = `#/learned/${id}`; return; }
+    if (choice === 'dropImages') {
+      if (!(await ask({ title: 'Seitenbilder löschen?', message: 'Der Text bleibt erhalten. Danach gibt es beim Korrigieren keinen Bildausschnitt mehr, und die Seiten können nicht neu erkannt werden.',
+        buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] }))) return;
+      for (const p of allP) if (p.status === 'done' && p.image) { delete p.image; await db.savePage(p); }
+      toast('Seitenbilder gelöscht');
+      return;
+    }
     if (choice === 'rename') {
       const r = await ask({ title: 'Buch umbenennen', input: { value: book.title }, buttons: [CANCEL, { label: 'Speichern', value: 'ok', primary: true }] });
       if (r && r.text) { book.title = r.text; await db.saveBook(book); route(); }
@@ -534,12 +603,39 @@ async function viewBook(id) {
       }
       return;
     }
-    if (choice === 'copy') {
+    if (choice === 'docx') {
+      const blob = bookDocx(book.title, allP.filter((p) => p.status === 'done').map((p) => ({ name: pageName(p), text: p.text, headings: p.headings })), { pageMarkers: settings.pageMarkers });
+      share({ title: book.title, blob, ext: 'docx' });
+    } else if (choice === 'copy') {
       copyText(text);
     } else {
       share({ title: book.title, text, asFile: choice === 'file' });
     }
   };
+}
+
+// ---------- Seite speichern (aus Zuschneiden und Serienmodus) ----------
+async function storeScan(bookId, warped) {
+  const { bin, regions } = preparePage(warped, ocr.WORKERS, { dewarp });
+  const c = grayToCanvas(bin);
+  const blob = await canvasToBlob(c, 'image/png');
+  releaseCanvas(c);
+  const order = await db.nextOrder(bookId);
+  await db.savePage({
+    id: db.uid(), bookId, order, label: '', status: 'queued',
+    image: blob, regions, text: '', createdAt: Date.now(),
+  });
+  await db.touchBook(bookId);
+}
+
+// Seitenerkennung plausibel? (sonst Ecken von Hand prüfen lassen)
+const FALLBACK_Q = JSON.stringify([[0.06, 0.06], [0.94, 0.06], [0.94, 0.94], [0.06, 0.94]]);
+function quadOk(q) {
+  if (JSON.stringify(q) === FALLBACK_Q) return false;
+  let a = 0;
+  for (let i = 0; i < 4; i++) { const [x1, y1] = q[i], [x2, y2] = q[(i + 1) % 4]; a += x1 * y2 - x2 * y1; }
+  a = Math.abs(a) / 2;
+  return a > 0.12 && a < 0.97;
 }
 
 // ---------- Zuschneiden ----------
@@ -557,7 +653,7 @@ async function viewCrop() {
   const total = st.files.length;
   const main = layout({
     title: total > 1 ? `Seite zuschneiden (${st.index + 1}/${total})` : 'Seite zuschneiden',
-    back: `#/book/${st.bookId}`,
+    back: st.returnTo || `#/book/${st.bookId}`,
     cls: 'crop',
     body: `
       <div class="crop-stage" data-role="stage">
@@ -565,15 +661,16 @@ async function viewCrop() {
         <svg data-role="svg"></svg>
         <canvas class="loupe" data-role="loupe" width="130" height="130"></canvas>
       </div>
-      <p class="hint">Ziehe die Ecken auf die Ecken der Buchseite.</p>
+      <p class="hint" data-role="hint">Ziehe die Ecken auf die Ecken der Buchseite.</p>
       <div class="btn-row crop-tools">
         <button class="btn" data-action="rotate">↻ Drehen</button>
+        <button class="btn" data-action="spread">📖 Doppelseite</button>
         <button class="btn" data-action="auto">Automatisch</button>
         <button class="btn" data-action="full">Ganzes Bild</button>
       </div>
       <div class="btn-row">
         ${total > 1 ? '<button class="btn" data-action="skip">Überspringen</button>' : ''}
-        ${st.fromCamera && total === 1
+        ${st.fromCamera && total === 1 && !st.returnTo
           ? `<button class="btn" data-action="ok">✓ Fertig</button>
              <button class="btn primary wide" data-action="ok-next">✓ Nächste Seite 📷</button>`
           : '<button class="btn primary" data-action="ok">Übernehmen</button>'}
@@ -583,14 +680,18 @@ async function viewCrop() {
   const done = busy('Foto wird geladen …');
   let source;
   try {
-    source = await loadImage(file);
+    source = file instanceof HTMLCanvasElement ? file : await loadImage(file);
   } catch (e) {
     done();
     toast('Foto konnte nicht geladen werden');
     return nextCrop();
   }
   done();
-  let corners = detectCorners(source);
+  // Doppelseiten-Modus wird pro Buch gemerkt
+  const spreadKey = `spread:${st.bookId}`;
+  let spread = localStorage.getItem(spreadKey) === '1';
+  const detect = () => (spread ? detectSpread(source) : [detectCorners(source)]);
+  let quads = detect();
 
   const stage = main.querySelector('[data-role="stage"]');
   const imgC = main.querySelector('[data-role="img"]');
@@ -616,14 +717,23 @@ async function viewCrop() {
   }
 
   function drawQuad() {
-    const pts = corners.map(([x, y]) => [x * dispW, y * dispH]);
-    svg.innerHTML = `
-      <polygon points="${pts.map((p) => p.join(',')).join(' ')}" class="quad"/>
-      ${pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="14" class="handle" data-i="${i}"/>`).join('')}`;
+    svg.innerHTML = quads.map((corners, q) => {
+      const pts = corners.map(([x, y]) => [x * dispW, y * dispH]);
+      const c = pts.reduce((a, p) => [a[0] + p[0] / 4, a[1] + p[1] / 4], [0, 0]);
+      return `<polygon points="${pts.map((p) => p.join(',')).join(' ')}" class="quad"/>
+        ${quads.length > 1 ? `<text x="${c[0]}" y="${c[1]}" class="quad-label">${q + 1}</text>` : ''}
+        ${pts.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="14" class="handle" data-i="${q * 4 + i}"/>`).join('')}`;
+    }).join('');
+    main.querySelector('[data-role="hint"]').textContent = quads.length > 1
+      ? 'Doppelseite: Ziehe die Ecken beider Seiten zurecht. Seite 1 ist die linke.'
+      : 'Ziehe die Ecken auf die Ecken der Buchseite.';
+    main.querySelector('[data-action="spread"]').classList.toggle('active', quads.length > 1);
   }
+  const cornerAt = (i) => quads[i >> 2][i & 3];
+  const setCorner = (i, v) => { quads[i >> 2][i & 3] = v; };
 
   function showLoupe(i) {
-    const [nx, ny] = corners[i];
+    const [nx, ny] = cornerAt(i);
     const sx = nx * source.width, sy = ny * source.height;
     const ctx = loupe.getContext('2d');
     const size = 55 * (source.width / dispW); // Ausschnitt ≈ 55 Bildschirmpunkte, 2,4-fach vergrößert
@@ -651,7 +761,7 @@ async function viewCrop() {
       const r = svg.getBoundingClientRect();
       const x = (e.clientX - r.left) / dispW, y = (e.clientY - r.top) / dispH;
       let best = 0, bd = Infinity;
-      corners.forEach(([cx, cy], i) => { const d = Math.hypot(cx - x, cy - y); if (d < bd) { bd = d; best = i; } });
+      quads.flat().forEach(([cx, cy], i) => { const d = Math.hypot(cx - x, cy - y); if (d < bd) { bd = d; best = i; } });
       if (bd > 0.25) return;
       drag = best;
     }
@@ -662,10 +772,10 @@ async function viewCrop() {
   svg.addEventListener('pointermove', (e) => {
     if (drag < 0) return;
     const r = svg.getBoundingClientRect();
-    corners[drag] = [
+    setCorner(drag, [
       Math.min(1, Math.max(0, (e.clientX - r.left) / dispW)),
       Math.min(1, Math.max(0, (e.clientY - r.top) / dispH)),
-    ];
+    ]);
     drawQuad();
     showLoupe(drag);
   });
@@ -682,39 +792,43 @@ async function viewCrop() {
     const r = rotateCanvas(source, true);
     releaseCanvas(source);
     source = r;
-    corners = detectCorners(source);
+    quads = detect();
     fit();
   };
-  main.querySelector('[data-action="auto"]').onclick = () => { corners = detectCorners(source); drawQuad(); };
-  main.querySelector('[data-action="full"]').onclick = () => { corners = [[0, 0], [1, 0], [1, 1], [0, 1]]; drawQuad(); };
+  main.querySelector('[data-action="spread"]').onclick = () => {
+    spread = !spread;
+    localStorage.setItem(spreadKey, spread ? '1' : '0');
+    quads = detect();
+    drawQuad();
+    toast(spread ? 'Doppelseite: beide Seiten werden getrennt erkannt' : 'Einzelseite');
+  };
+  main.querySelector('[data-action="auto"]').onclick = () => { quads = detect(); drawQuad(); };
+  main.querySelector('[data-action="full"]').onclick = () => {
+    quads = spread ? [[[0, 0], [0.5, 0], [0.5, 1], [0, 1]], [[0.5, 0], [1, 0], [1, 1], [0.5, 1]]] : [[[0, 0], [1, 0], [1, 1], [0, 1]]];
+    drawQuad();
+  };
   const skip = main.querySelector('[data-action="skip"]');
   if (skip) skip.onclick = () => { releaseCanvas(source); nextCrop(); };
 
   // Seite aufbereiten und in die Warteschlange stellen
-  async function store(warped) {
-    const { bin, regions } = preparePage(warped, ocr.WORKERS, { dewarp });
-    const c = grayToCanvas(bin);
-    const blob = await canvasToBlob(c, 'image/png');
-    releaseCanvas(c);
+  async function store(warpedList) {
+    for (const warped of warpedList) await storeOne(warped);
     releaseCanvas(source);
-    const order = await db.nextOrder(st.bookId);
-    await db.savePage({
-      id: db.uid(), bookId: st.bookId, order, label: '', status: 'queued',
-      image: blob, regions, text: '', createdAt: Date.now(),
-    });
-    await db.touchBook(st.bookId);
-    st.added++;
     ocr.kick();
+  }
+  async function storeOne(warped) {
+    await storeScan(st.bookId, warped);
+    st.added++;
   }
 
   // Unscharf? Dann nachfragen. true = trotzdem verwenden
-  async function blurCheck(warped) {
-    if (sharpness(warped) >= SHARPNESS_MIN) return true;
+  async function blurCheck(warpedList) {
+    if (warpedList.every((w) => sharpness(w) >= SHARPNESS_MIN)) return true;
     const use = await ask({ title: 'Foto unscharf', message: 'Das Foto wirkt unscharf oder verwackelt. Die Texterkennung wird dadurch deutlich schlechter.',
       buttons: [{ label: 'Trotzdem verwenden', value: true }, { label: 'Neu fotografieren', value: false, primary: true }] });
     if (!use) {
       releaseCanvas(source);
-      if (st.fromCamera) { st.retake = true; location.hash = '#/next'; } else nextCrop();
+      if (st.returnTo) { cropState = null; location.hash = st.returnTo; } else if (st.fromCamera) { st.retake = true; location.hash = '#/next'; } else nextCrop();
     }
     return !!use;
   }
@@ -723,7 +837,7 @@ async function viewCrop() {
     let stop = busy('Seite wird aufbereitet …');
     try {
       await new Promise((r) => setTimeout(r, 30));
-      const warped = warpPage(source, corners);
+      const warped = quads.map((c) => warpPage(source, c));
       stop();
       if (!(await blurCheck(warped))) return;
       stop = busy('Seite wird aufbereitet …');
@@ -734,7 +848,7 @@ async function viewCrop() {
     } finally {
       stop();
     }
-    if (st.fromCamera) { cropState = null; location.hash = `#/book/${st.bookId}`; } else nextCrop();
+    if (st.returnTo) { cropState = null; location.hash = st.returnTo; } else if (st.fromCamera) { cropState = null; location.hash = `#/book/${st.bookId}`; } else nextCrop();
   };
 
   // Speichern und sofort die Kamera für die nächste Seite öffnen.
@@ -742,8 +856,8 @@ async function viewCrop() {
   const okNext = main.querySelector('[data-action="ok-next"]');
   if (okNext) okNext.onclick = () => {
     let warped;
-    try { warped = warpPage(source, corners); } catch (e) { logError('crop', e); toast('Fehler beim Aufbereiten'); return; }
-    if (sharpness(warped) < SHARPNESS_MIN) {
+    try { warped = quads.map((c) => warpPage(source, c)); } catch (e) { logError('crop', e); toast('Fehler beim Aufbereiten'); return; }
+    if (warped.some((w) => sharpness(w) < SHARPNESS_MIN)) {
       blurCheck(warped).then(async (use) => { if (use) { await store(warped); location.hash = '#/next'; } });
       return;
     }
@@ -787,6 +901,236 @@ async function viewNext() {
   };
 }
 
+// ---------- Serienmodus: Kamera in der App ----------
+let camSession = null; // zählt die Seiten einer Kamerarunde (auch über das Zuschneiden hinweg)
+const liveCameraAvailable = () => !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+async function viewCamera(bookId) {
+  const book = await db.getBook(bookId);
+  if (!book) { location.hash = '#/scanner'; return; }
+  const spreadKey = `spread:${bookId}`;
+  let spread = localStorage.getItem(spreadKey) === '1';
+  $app.innerHTML = `<div class="cam">
+      <video playsinline muted autoplay data-role="video"></video>
+      <svg class="cam-overlay" data-role="overlay"></svg>
+      <div class="cam-top">
+        <a class="cam-btn" href="#/book/${bookId}">Fertig</a>
+        <span class="cam-count" data-role="count">${camSession && camSession.bookId === bookId ? camSession.count : 0} Seiten</span>
+        <button class="cam-btn ${spread ? 'active' : ''}" data-action="spread">📖 Doppelseite</button>
+      </div>
+      <p class="cam-hint" data-role="hint">Seite ins Bild halten – der Rahmen zeigt, was erkannt wird.</p>
+      <div class="cam-bottom">
+        <button class="cam-btn" data-action="system">Systemkamera</button>
+        <button class="shutter" data-action="shoot" aria-label="Auslösen"></button>
+        <span class="cam-thumb" data-role="thumb"></span>
+      </div>
+      <div class="cam-flash" data-role="flash"></div>
+    </div>`;
+  const $ = (sel) => $app.querySelector(sel);
+  const video = $('[data-role="video"]'), overlay = $('[data-role="overlay"]');
+  if (!camSession || camSession.bookId !== bookId) camSession = { bookId, count: 0 };
+  let stream = null, timer = null, stopped = false, count = camSession.count, saving = Promise.resolve();
+  const stop = () => {
+    stopped = true;
+    clearInterval(timer);
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+  };
+  onCleanup(stop);
+  document.body.classList.add('cam-open');
+  onCleanup(() => document.body.classList.remove('cam-open'));
+  const fallback = async (why) => {
+    stop();
+    if (why) toast(why);
+    const files = await pickFiles({ camera: true });
+    if (files.length) startCrop(bookId, files, true); else location.hash = `#/book/${bookId}`;
+  };
+  $('[data-action="system"]').onclick = () => fallback();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+    });
+  } catch (e) {
+    logError('kamera', e);
+    $('[data-role="hint"]').textContent = 'Kamera nicht verfügbar – bitte den Kamerazugriff erlauben oder die Systemkamera verwenden.';
+    return;
+  }
+  if (stopped) { stream.getTracks().forEach((t) => t.stop()); return; }
+  video.srcObject = stream;
+  await video.play().catch(() => {});
+  await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, { once: true })));
+
+  const grab = (maxSide) => {
+    const k = maxSide ? Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight)) : 1;
+    const c = document.createElement('canvas');
+    c.width = Math.round(video.videoWidth * k); c.height = Math.round(video.videoHeight * k);
+    c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+    return c;
+  };
+  const detect = (c) => (spread ? detectSpread(c) : [detectCorners(c)]);
+  // Video füllt den Bildschirm (object-fit: cover) – Koordinaten umrechnen
+  const toScreen = ([x, y]) => {
+    const vw = video.videoWidth, vh = video.videoHeight, sw = video.clientWidth, sh = video.clientHeight;
+    const s = Math.max(sw / vw, sh / vh);
+    return [x * vw * s - (vw * s - sw) / 2, y * vh * s - (vh * s - sh) / 2];
+  };
+  const drawLive = (quads, ok) => {
+    overlay.setAttribute('viewBox', `0 0 ${video.clientWidth} ${video.clientHeight}`);
+    overlay.innerHTML = quads.map((q) => `<polygon class="${ok ? 'live-ok' : 'live-bad'}" points="${q.map(toScreen).map((p) => p.join(',')).join(' ')}"/>`).join('');
+  };
+  timer = setInterval(() => {
+    if (stopped || document.hidden || !video.videoWidth) return;
+    const c = grab(400);
+    const qs = detect(c);
+    releaseCanvas(c);
+    drawLive(qs, qs.every(quadOk));
+  }, 500);
+
+  $('[data-action="spread"]').onclick = (e) => {
+    spread = !spread;
+    localStorage.setItem(spreadKey, spread ? '1' : '0');
+    e.currentTarget.classList.toggle('active', spread);
+    toast(spread ? 'Doppelseite: beide Seiten werden getrennt erkannt' : 'Einzelseite');
+  };
+  const flash = (cls) => { const f = $('[data-role="flash"]'); f.className = `cam-flash ${cls}`; setTimeout(() => { f.className = 'cam-flash'; }, 350); };
+  $('[data-action="shoot"]').onclick = async () => {
+    if (!video.videoWidth) return;
+    const frame = grab(0);
+    const qs = detect(frame);
+    if (!qs.every(quadOk)) {
+      // Seite nicht sicher erkannt: Ecken von Hand prüfen, danach zurück zur Kamera
+      stop();
+      cropState = { bookId, files: [frame], index: 0, fromCamera: true, added: 0, returnTo: `#/camera/${bookId}` };
+      location.hash = '#/crop';
+      return;
+    }
+    const warped = qs.map((q) => warpPage(frame, q));
+    if (warped.some((w) => sharpness(w) < SHARPNESS_MIN)) {
+      releaseCanvas(frame);
+      flash('bad');
+      toast('Unscharf – bitte ruhig halten und nochmal auslösen');
+      return;
+    }
+    flash('ok');
+    count += warped.length;
+    camSession.count = count;
+    $('[data-role="count"]').textContent = `${count} ${count === 1 ? 'Seite' : 'Seiten'}`;
+    const thumb = grab(160);
+    $('[data-role="thumb"]').style.backgroundImage = `url(${thumb.toDataURL('image/jpeg', 0.6)})`;
+    releaseCanvas(thumb);
+    releaseCanvas(frame);
+    // nacheinander speichern, damit die Reihenfolge stimmt
+    saving = saving.then(async () => { for (const w of warped) await storeScan(bookId, w); ocr.kick(); })
+      .catch((e) => { logError('kamera', e); toast('Fehler beim Speichern: ' + (e.message || e)); });
+  };
+  $app.querySelector('.cam-top a').onclick = async (e) => { e.preventDefault(); await saving; camSession = null; location.hash = `#/book/${bookId}`; };
+  $('[data-role="hint"]').textContent = `Grüner Rahmen = Seite erkannt. Auslösen, umblättern, auslösen … (${video.videoWidth}×${video.videoHeight})`;
+}
+
+// ---------- Wortkorrektur (Seite und Prüfmodus) ----------
+const bitmaps = new Map(); // pageId -> Promise<ImageBitmap>
+function pageBitmap(page) {
+  if (!page.image) return null;
+  if (!bitmaps.has(page.id)) {
+    if (bitmaps.size > 3) { const [k, v] = bitmaps.entries().next().value; v.then((b) => b.close && b.close()).catch(() => {}); bitmaps.delete(k); }
+    bitmaps.set(page.id, createImageBitmap(page.image));
+  }
+  return bitmaps.get(page.id);
+}
+
+// Ausschnitt rund um ein Wort (bei Silbentrennung beide Zeilenstücke untereinander)
+async function wordCrop(page, boxes) {
+  if (!boxes || !boxes.length || !page.image) return null;
+  let bmp;
+  try { bmp = await pageBitmap(page); } catch { return null; }
+  if (!bmp) return null;
+  const parts = boxes.map(([x0, y0, x1, y1]) => {
+    const h = Math.max(12, y1 - y0);
+    const sx = Math.max(0, Math.round(x0 - h * 6)), ex = Math.min(bmp.width, Math.round(x1 + h * 6));
+    const sy = Math.max(0, Math.round(y0 - h * 0.9)), ey = Math.min(bmp.height, Math.round(y1 + h * 0.9));
+    return { sx, sy, w: ex - sx, h: ey - sy, box: [x0, y0, x1, y1] };
+  });
+  const W = Math.max(...parts.map((p) => p.w)), gap = 6;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = parts.reduce((s, p) => s + p.h, 0) + gap * (parts.length - 1);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  let y = 0;
+  for (const p of parts) {
+    ctx.drawImage(bmp, p.sx, p.sy, p.w, p.h, 0, y, p.w, p.h);
+    ctx.fillStyle = 'rgba(255, 200, 0, 0.35)';
+    ctx.fillRect(p.box[0] - p.sx - 3, p.box[1] - p.sy - 3 + y, p.box[2] - p.box[0] + 6, p.box[3] - p.box[1] + 6);
+    y += p.h + gap;
+  }
+  c.className = 'word-crop';
+  return c;
+}
+
+// Dialog für ein unsicheres Wort. Ergebnis: { value: 'keep'|'fix'|'skip', text } oder null
+async function wordDialog(page, i, { review = false, progress = '' } = {}) {
+  const u = page.uncertain[i];
+  const [a, b] = u;
+  const t = page.text;
+  const before = t.slice(Math.max(0, a - 40), a).replace(/\s+/g, ' ');
+  const after = t.slice(b, b + 40).replace(/\s+/g, ' ');
+  const media = await wordCrop(page, u[3]);
+  const buttons = review
+    ? [{ label: 'Übernehmen', value: 'fix', primary: true }, { label: 'Passt so', value: 'keep' }, { label: 'Überspringen', value: 'skip' }]
+    : [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }];
+  return ask({ title: progress || 'Wort korrigieren', media, message: `…${before}[ ${t.slice(a, b)} ]${after}…`, input: { value: t.slice(a, b) }, buttons });
+}
+
+// Wort korrigieren bzw. bestätigen, daraus lernen, Rückgängig anbieten. true = geändert
+async function correctWord(page, book, i, opts = {}) {
+  const r = await wordDialog(page, i, opts);
+  if (!r || r.value === 'skip') return r && r.value === 'skip' ? 'skip' : false;
+  await applyWord(page, book, i, r.value === 'keep' ? null : r.text, { offer: !opts.review });
+  return true;
+}
+
+async function applyWord(page, book, i, newWord, { offer = true } = {}) {
+  const u = page.uncertain[i];
+  const [a, b] = u;
+  const raw = u[2] || '';
+  const t = page.text;
+  const shown = t.slice(a, b);
+  const word = newWord == null ? shown : newWord;
+  const undoPage = { text: page.text, uncertain: page.uncertain, edited: page.edited };
+  if (book) Object.assign(book, await db.getBook(book.id)); // aktuellen Stand holen
+  const undoLearned = book ? JSON.stringify(book.learned || {}) : null;
+  const delta = word.length - (b - a);
+  page.text = t.slice(0, a) + word + t.slice(b);
+  page.uncertain = page.uncertain.filter((_, k) => k !== i).map((x) => (x[0] >= b ? [x[0] + delta, x[1] + delta, ...x.slice(2)] : x));
+  if (word !== shown) page.edited = true;
+  await db.savePage(page);
+  undoToast(word === shown ? `„${shown}“ bestätigt` : `„${shown}“ → „${word}“`, async () => {
+    Object.assign(page, undoPage);
+    await db.savePage(page);
+    if (book) { book.learned = JSON.parse(undoLearned); await db.saveBook(book); }
+    window.dispatchEvent(new CustomEvent('page-undo', { detail: page.id }));
+  });
+  // Aus der Korrektur lernen (pro Buch)
+  if (!book) return;
+  let pairs = [];
+  if (word === shown) {
+    learn.recordWord(book, shown);
+    await db.saveBook(book);
+    reapplyBook(book, page.id, [learn.splitToken(shown).core]).catch((e) => logError('lernen', e));
+  } else {
+    const from = learn.splitToken(raw || shown).core;
+    const to = learn.splitToken(word).core;
+    // Ein häufiges, gültiges Wort nicht buchweit ersetzen (das wäre meist falsch) – nur das neue Wort merken
+    if (!raw && spell.isReady() && spell.frequency(from) < 4.5) learn.recordWord(book, to);
+    else if (learn.recordFix(book, from, to)) pairs = [[from, to]];
+    // auch das angezeigte Wort merken, falls die Wörterbuch-Korrektur es schon verändert hatte
+    const sc = learn.splitToken(shown).core;
+    if (raw && sc !== from && spell.isReady() && !spell.correctWord(sc, 95).known) learn.recordFix(book, sc, to);
+    await db.saveBook(book);
+    if (offer) await offerApply(book, page.id, pairs);
+    else if (pairs.length) reapplyBook(book, page.id, pairs.map(([f]) => f)).catch((e) => logError('lernen', e));
+  }
+}
+
 // ---------- Einzelne Seite ----------
 async function viewPage(id, params) {
   const page = await db.getPage(id);
@@ -827,59 +1171,22 @@ async function viewPage(id, params) {
       return;
     }
     $body.innerHTML = `
-      ${settings.markUncertain && page.uncertain && page.uncertain.length ? `<p class="legend"><mark class="unsure">${page.uncertain.length} ${page.uncertain.length === 1 ? 'Stelle' : 'Stellen'}</mark> unsicher erkannt – zum Korrigieren antippen.</p>` : ''}
-      <article class="text" data-role="text">${highlight(page.text || '', { uncertain: page.uncertain || [], query }) || '<i class="muted">Kein Text erkannt.</i>'}</article>
+      ${settings.markUncertain && page.uncertain && page.uncertain.length ? `<p class="legend"><mark class="unsure">${page.uncertain.length} ${page.uncertain.length === 1 ? 'Stelle' : 'Stellen'}</mark> unsicher erkannt – zum Korrigieren antippen. <a href="#/review/${page.bookId}?page=${page.id}">Nacheinander prüfen ›</a></p>` : ''}
+      <article class="text" data-role="text">${highlight(page.text || '', { uncertain: page.uncertain || [], query, headings: page.headings }) || '<i class="muted">Kein Text erkannt.</i>'}</article>
       <div class="btn-row sticky-bottom">
         <button class="btn" data-action="share">Teilen</button>
         <button class="btn primary" data-action="edit">Bearbeiten</button>
       </div>`;
     $body.querySelector('[data-action="edit"]').onclick = renderEdit;
-    // Unsicheres Wort antippen -> direkt korrigieren
+    // Unsicheres Wort antippen -> direkt korrigieren (mit Bildausschnitt, falls vorhanden)
     $body.querySelector('[data-role="text"]').onclick = async (e) => {
       const m = e.target.closest('mark.unsure');
       if (!m) return;
-      const i = Number(m.dataset.u);
-      const [a, b] = page.uncertain[i];
-      const t = page.text;
-      const before = t.slice(Math.max(0, a - 40), a).replace(/\s+/g, ' ');
-      const after = t.slice(b, b + 40).replace(/\s+/g, ' ');
-      const r = await ask({
-        title: 'Wort korrigieren',
-        message: `…${before}[ ${t.slice(a, b)} ]${after}…`,
-        input: { value: t.slice(a, b) },
-        buttons: [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }],
-      });
-      if (!r) return;
-      const shown = t.slice(a, b);
-      const word = r.value === 'keep' ? shown : r.text;
-      const delta = word.length - (b - a);
-      page.text = t.slice(0, a) + word + t.slice(b);
-      page.uncertain = page.uncertain.filter((_, k) => k !== i).map((u) => (u[0] >= b ? [u[0] + delta, u[1] + delta, ...u.slice(2)] : u));
-      if (r.value === 'fix' && word !== shown) page.edited = true;
-      await db.savePage(page);
+      const done = await correctWord(page, book, Number(m.dataset.u));
+      if (!done) return;
       const y = window.scrollY;
       renderRead();
       window.scrollTo(0, y);
-      // Aus der Korrektur lernen (pro Buch)
-      if (!book) return;
-      Object.assign(book, await db.getBook(book.id)); // aktuellen Stand holen
-      let pairs = [];
-      if (r.value === 'keep' || word === shown) {
-        learn.recordWord(book, shown);
-        await db.saveBook(book);
-        reapplyBook(book, id, [learn.splitToken(shown).core]).catch((e) => logError('lernen', e));
-      } else {
-        const from = learn.splitToken(m.dataset.raw || shown).core;
-        const to = learn.splitToken(word).core;
-        // Ein häufiges, gültiges Wort nicht buchweit ersetzen (das wäre meist falsch) – nur das neue Wort merken
-        if (!m.dataset.raw && spell.isReady() && spell.frequency(from) < 4.5) learn.recordWord(book, to);
-        else if (learn.recordFix(book, from, to)) pairs = [[from, to]];
-        // auch das angezeigte Wort merken, falls die Wörterbuch-Korrektur es schon verändert hatte
-        const sc = learn.splitToken(shown).core;
-        if (m.dataset.raw && sc !== from && spell.isReady() && !spell.correctWord(sc, 95).known) learn.recordFix(book, sc, learn.splitToken(word).core);
-        await db.saveBook(book);
-        await offerApply(book, id, pairs);
-      }
     };
     $body.querySelector('[data-action="share"]').onclick = () =>
       share({ title: `${book ? book.title + ' – ' : ''}${pageName(page)}`, text: page.text || '' });
@@ -930,6 +1237,9 @@ async function viewPage(id, params) {
   }
 
   renderRead();
+  const onUndo = (e) => { if (e.detail === id && !editing) renderRead(); };
+  window.addEventListener('page-undo', onUndo);
+  onCleanup(() => window.removeEventListener('page-undo', onUndo));
 
   onCleanup(ocr.onUpdate(async (ev) => {
     if (ev.pageId !== id || editing) return;
@@ -947,6 +1257,7 @@ async function viewPage(id, params) {
       { label: 'Seitenzahl ändern', value: 'label' },
     ];
     if (page.ocr) items.push({ label: page.edited ? 'Änderungen verwerfen (neu umwandeln)' : 'Neu umwandeln', value: 'redo' });
+    if (page.image && page.status === 'done') items.push({ label: 'Text neu erkennen (aus Seitenbild)', value: 'reocr' });
     items.push({ label: 'Text kopieren', value: 'copy' });
     items.push({ label: 'Seite löschen', value: 'delete', danger: true });
     const c = await sheet(pageName(page), items);
@@ -959,8 +1270,15 @@ async function viewPage(id, params) {
       if (page.edited && !(await ask({ title: 'Neu umwandeln?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
         buttons: [CANCEL, { label: 'Neu umwandeln', value: true, danger: true }] }))) return;
       const r = await remodernize(page.ocr, book);
-      Object.assign(page, { text: r.text, uncertain: r.uncertain, edited: false });
+      Object.assign(page, { text: r.text, uncertain: r.uncertain, headings: r.headings, edited: false });
       await db.savePage(page);
+      renderRead();
+    } else if (c === 'reocr') {
+      if (page.edited && !(await ask({ title: 'Neu erkennen?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
+        buttons: [CANCEL, { label: 'Neu erkennen', value: true, danger: true }] }))) return;
+      Object.assign(page, { status: 'queued', edited: false });
+      await db.savePage(page);
+      ocr.kick();
       renderRead();
     } else if (c === 'copy') {
       copyText(page.text || '');
@@ -971,6 +1289,44 @@ async function viewPage(id, params) {
       }
     }
   };
+}
+
+// ---------- Prüfmodus: alle unsicheren Stellen eines Buchs nacheinander ----------
+async function viewReview(bookId, params) {
+  const book = await db.getBook(bookId);
+  if (!book) { location.hash = '#/scanner'; return; }
+  const main = layout({ title: 'Prüfen', back: `#/book/${bookId}`, body: '<div data-role="out"></div>' });
+  const $out = main.querySelector('[data-role="out"]');
+  const skipped = new Set(); // "pageId:a" – in dieser Runde übersprungen
+  let stopped = false;
+  onCleanup(() => { stopped = true; document.querySelectorAll('.dialog-wrap').forEach((d) => d.remove()); });
+  const total0 = (await db.listPages(bookId)).reduce((s, p) => s + (p.status === 'done' ? (p.uncertain || []).length : 0), 0);
+  let doneCount = 0;
+  for (;;) {
+    if (stopped) return;
+    const pages = sortPages(await db.listPages(bookId)).filter((p) => p.status === 'done');
+    let page = null, i = -1;
+    const startAt = params.get('page');
+    const order = startAt ? [...pages.filter((p) => p.id === startAt), ...pages.filter((p) => p.id !== startAt)] : pages;
+    for (const p of order) {
+      const k = (p.uncertain || []).findIndex((u) => !skipped.has(`${p.id}:${u[0]}:${p.text.slice(u[0], u[1])}`));
+      if (k >= 0) { page = p; i = k; break; }
+    }
+    const left = pages.reduce((s, p) => s + (p.uncertain || []).length, 0);
+    if (!page) {
+      $out.innerHTML = `<div class="center"><p class="big-check">✓</p><p><b>${left ? 'Alle übrigen Stellen übersprungen.' : 'Keine unsicheren Stellen mehr.'}</b></p>
+        <p class="muted">${doneCount} ${doneCount === 1 ? 'Stelle' : 'Stellen'} geprüft${left ? ` · ${left} übersprungen` : ''}.</p>
+        <a class="btn primary" href="#/book/${bookId}">Zurück zum Buch</a></div>`;
+      return;
+    }
+    $out.innerHTML = `<p class="muted center">${esc(pageName(page))} · noch ${left} ${left === 1 ? 'Stelle' : 'Stellen'}</p>
+      <div class="progress"><span style="width:${total0 ? Math.round(100 * (1 - left / Math.max(total0, left))) : 100}%"></span></div>
+      <p class="center"><a class="btn small" href="#/page/${page.id}">Ganze Seite ansehen</a></p>`;
+    const r = await correctWord(page, book, i, { review: true, progress: `${pageName(page)} · noch ${left}` });
+    if (stopped) return;
+    if (!r) { location.hash = `#/book/${bookId}`; return; } // abgebrochen
+    if (r === 'skip') { const u = page.uncertain[i]; skipped.add(`${page.id}:${u[0]}:${page.text.slice(u[0], u[1])}`); } else doneCount++;
+  }
 }
 
 // ---------- Gelernte Korrekturen ----------
@@ -1078,6 +1434,10 @@ async function viewSettings() {
         <span>Zeilen zu Absätzen zusammenfügen<br><small>Silbentrennung am Zeilenende wird aufgelöst.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="markUncertain" ${settings.markUncertain ? 'checked' : ''}>
         <span>Unsicher erkannte Wörter gelb markieren</span></label>
+      <label class="toggle"><input type="checkbox" data-set="liveCamera" ${settings.liveCamera ? 'checked' : ''}>
+        <span>Serienmodus (Kamera in der App)<br><small>Auslösen, umblättern, auslösen – Ecken nur prüfen, wenn die Seite nicht sicher erkannt wurde. Aus: Systemkamera mit voller Fotoauflösung.</small></span></label>
+      <label class="toggle"><input type="checkbox" data-set="keepImages" ${settings.keepImages ? 'checked' : ''}>
+        <span>Seitenbilder behalten<br><small>Zeigt beim Korrigieren den Ausschnitt aus der Buchseite und erlaubt eine neue Erkennung. Etwa 0,1–0,2 MB pro Seite; im Buchmenü wieder löschbar.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="spell" ${settings.spell ? 'checked' : ''}>
         <span>Wörterbuch-Korrektur<br><small>Behebt typische Fraktur-Verwechslungen (z.&nbsp;B. „Zitze“ → „Hitze“) und markiert unbekannte Wörter.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="pageMarkers" ${settings.pageMarkers ? 'checked' : ''}>
@@ -1159,7 +1519,7 @@ async function viewSettings() {
     for (const p of await db.allPages()) {
       if (p.status !== 'done' || p.edited || !p.ocr) continue;
       const r = await remodernize(p.ocr, books.get(p.bookId));
-      Object.assign(p, { text: r.text, uncertain: r.uncertain });
+      Object.assign(p, { text: r.text, uncertain: r.uncertain, headings: r.headings });
       await db.savePage(p);
       n++;
     }
@@ -1227,6 +1587,8 @@ async function route() {
       case 'search': return await viewSearch(params);
       case 'settings': return await viewSettings();
       case 'learned': return await viewLearned(parts[1]);
+      case 'review': return await viewReview(parts[1], params);
+      case 'camera': return await viewCamera(parts[1]);
       default: location.hash = '#/';
     }
   } catch (e) {
@@ -1237,6 +1599,21 @@ async function route() {
 }
 
 installGlobalHandlers();
+
+// Doppelt fotografierte Seite sofort melden
+ocr.onUpdate(async (ev) => {
+  if (ev.type !== 'done' || !ev.duplicateOf) return;
+  const p = await db.getPage(ev.pageId);
+  if (!p) return;
+  actionToast(`Seite ${ev.label} gibt es schon`, [
+    { label: 'Neue löschen', run: async () => {
+      await db.deletePage(p.id);
+      undoToast(`Doppelte Seite ${ev.label} gelöscht`, async () => { await db.savePage(p); route(); });
+      if (location.hash.includes(p.id)) location.hash = `#/book/${p.bookId}`; else if (location.hash.startsWith('#/book/')) route();
+    } },
+    { label: 'Vergleichen', run: () => { location.hash = `#/page/${ev.duplicateOf}`; } },
+  ]);
+});
 window.addEventListener('hashchange', route);
 route();
 ocr.resume();

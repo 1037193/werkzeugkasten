@@ -103,28 +103,40 @@ export function detectCorners(canvas) {
     };
 
     const cx = Math.floor(w / 2), cy = Math.floor(h / 2);
-    // Linker/rechter Rand in zwei Höhenbändern
-    const side = [];
-    for (const [a, b] of [[0.2, 0.4], [0.6, 0.8]]) {
+    // Ränder in mehreren Bändern messen und robust eine Gerade anpassen,
+    // damit ein einzelner Fehlgriff (Schatten, Nachbarseite) den Rahmen nicht verkippt.
+    const BANDS = [0.12, 0.26, 0.40, 0.54, 0.68, 0.82];
+    const BW = 0.12;
+    const side = BANDS.map((a) => {
+      const p = colProfile(Math.floor(h * a), Math.floor(h * (a + BW)));
+      const lvl = paperLevel(p, Math.floor(w * 0.3), Math.floor(w * 0.7));
+      return { y: (a + BW / 2) * h, l: walk(p, cx, -1, lvl), r: walk(p, cx, 1, lvl) };
+    });
+    // Zwei Hauptbänder (bewährte Messung); nur wenn sie der robusten Geraden widersprechen,
+    // gilt die robuste Anpassung über alle Bänder.
+    const main = [[0.2, 0.4], [0.6, 0.8]].map(([a, b]) => {
       const p = colProfile(Math.floor(h * a), Math.floor(h * b));
       const lvl = paperLevel(p, Math.floor(w * 0.3), Math.floor(w * 0.7));
-      side.push({ y: (a + b) / 2 * h, l: walk(p, cx, -1, lvl), r: walk(p, cx, 1, lvl) });
-    }
-    const left = Math.max(side[0].l, side[1].l), right = Math.min(side[0].r, side[1].r);
+      return { y: (a + b) / 2 * h, l: walk(p, cx, -1, lvl), r: walk(p, cx, 1, lvl) };
+    });
+    const Lf = pickFit(main.map((s) => [s.y, s.l]), robustFit(side.map((s) => [s.y, s.l]), w), w);
+    const Rf = pickFit(main.map((s) => [s.y, s.r]), robustFit(side.map((s) => [s.y, s.r]), w), w);
+    const left = Math.max(...main.map((s) => Lf.at(s.y))), right = Math.min(...main.map((s) => Rf.at(s.y)));
     if (right - left < w * 0.25) return fallback;
-    // Oberer/unterer Rand in zwei Spaltenbändern innerhalb der Seite
-    const tb = [];
     const pw = right - left;
-    for (const [a, b] of [[0.2, 0.4], [0.6, 0.8]]) {
+    const mainTb = [[0.2, 0.4], [0.6, 0.8]].map(([a, b]) => {
       const x0 = Math.floor(left + pw * a), x1 = Math.max(x0 + 1, Math.floor(left + pw * b));
       const p = rowProfile(x0, x1);
       const lvl = paperLevel(p, Math.floor(h * 0.3), Math.floor(h * 0.7));
-      tb.push({ x: (x0 + x1) / 2, t: walk(p, cy, -1, lvl), b: walk(p, cy, 1, lvl) });
-    }
-    const L = lineThrough([side[0].l, side[0].y], [side[1].l, side[1].y]);
-    const R = lineThrough([side[0].r, side[0].y], [side[1].r, side[1].y]);
-    const T = lineThrough([tb[0].x, tb[0].t], [tb[1].x, tb[1].t]);
-    const B = lineThrough([tb[0].x, tb[0].b], [tb[1].x, tb[1].b]);
+      return { x: (x0 + x1) / 2, t: walk(p, cy, -1, lvl), b: walk(p, cy, 1, lvl) };
+    });
+    // oben/unten: zwei Bänder genügen (Wölbung am Fuß ist hier wichtiger als Ausreißer)
+    const twoPoint = ([p, q]) => { const m = q[0] !== p[0] ? (q[1] - p[1]) / (q[0] - p[0]) : 0; return { m, n: p[1] - m * p[0] }; };
+    const Tf = twoPoint(mainTb.map((s) => [s.x, s.t]));
+    const Bf = twoPoint(mainTb.map((s) => [s.x, s.b]));
+    // Geraden als a*x + b*y = c: senkrechte Ränder x = m*y + n, waagrechte y = m*x + n
+    const L = [1, -Lf.m, Lf.n], R = [1, -Rf.m, Rf.n];
+    const T = [-Tf.m, 1, Tf.n], B = [-Bf.m, 1, Bf.n];
     const quad = [intersect(T, L), intersect(T, R), intersect(B, R), intersect(B, L)]
       .map((pt) => pt ? [clamp01(pt[0] / w), clamp01(pt[1] / h)] : null);
     if (quad.some((q) => !q) || polyArea(quad) < 0.12) return fallback;
@@ -136,6 +148,32 @@ export function detectCorners(canvas) {
 
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 
+// Gerade v = m*u + n durch Messpunkte [u, v]; Ausreißer (weit vom Median) werden verworfen,
+// die Neigung ist begrenzt. Bei zu wenig Übereinstimmung: gerade Linie durch den Median.
+function robustFit(pts, size) {
+  const med = (arr) => { const s = arr.slice().sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+  const mv = med(pts.map((p) => p[1]));
+  const ins = pts.filter((p) => Math.abs(p[1] - mv) <= size * 0.05);
+  let m = 0, n = mv;
+  if (ins.length >= 3) {
+    const mu = ins.reduce((s, p) => s + p[0], 0) / ins.length;
+    const vv = ins.reduce((s, p) => s + p[1], 0) / ins.length;
+    let sxy = 0, sxx = 0;
+    for (const [u, v] of ins) { sxy += (u - mu) * (v - vv); sxx += (u - mu) * (u - mu); }
+    m = sxx > 0 ? Math.max(-0.12, Math.min(0.12, sxy / sxx)) : 0;
+    n = vv - m * mu;
+  }
+  return { m, n, at: (u) => m * u + n };
+}
+
+// Gerade durch zwei Punkte, falls sie mit der robusten Geraden übereinstimmt (±2,5 %)
+function pickFit([p, q], robust, size) {
+  const m = q[0] !== p[0] ? (q[1] - p[1]) / (q[0] - p[0]) : 0;
+  const n = p[1] - m * p[0];
+  const ok = Math.abs(m) <= 0.12 && [p, q].every(([u, v]) => Math.abs(v - robust.at(u)) <= size * 0.025);
+  return ok ? { m, n, at: (u) => m * u + n } : robust;
+}
+
 function smooth(p, r) {
   const out = new Float32Array(p.length);
   for (let i = 0; i < p.length; i++) {
@@ -144,12 +182,6 @@ function smooth(p, r) {
     out[i] = s / n;
   }
   return out;
-}
-
-function lineThrough(a, b) {
-  // a*x + b*y = c
-  const A = b[1] - a[1], B = a[0] - b[0];
-  return [A, B, A * a[0] + B * a[1]];
 }
 
 function intersect(l1, l2) {
@@ -570,4 +602,52 @@ export function preparePage(warped, nStrips, { dewarp = null } = {}) {
     r.scale = lp ? Math.round(Math.min(1.5, Math.max(0.4, TARGET_PITCH / lp)) * 1000) / 1000 : 1;
   }
   return { bin, regions, curved };
+}
+
+// ---------- Doppelseite ----------
+// Buchfalz finden: dunkelster senkrechter Streifen (Schatten) im mittleren Bilddrittel.
+// Ergebnis: x als Anteil der Bildbreite.
+export function findGutter(canvas) {
+  const S = 400;
+  const scale = S / Math.max(canvas.width, canvas.height);
+  const w = Math.max(16, Math.round(canvas.width * scale)), h = Math.max(16, Math.round(canvas.height * scale));
+  const small = document.createElement('canvas');
+  small.width = w; small.height = h;
+  small.getContext('2d').drawImage(canvas, 0, 0, w, h);
+  const g = maxFilter(toGray(small), w, h, 2); // Schrift ausblenden
+  releaseCanvas(small);
+  const col = new Float64Array(w);
+  const ya = Math.floor(h * 0.15), yb = Math.ceil(h * 0.85);
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let y = ya; y < yb; y++) s += g[y * w + x];
+    col[x] = s / (yb - ya);
+  }
+  const r = Math.max(1, Math.round(w / 100));
+  let best = Math.round(w / 2), bv = Infinity;
+  for (let x = Math.floor(w * 0.33); x <= Math.ceil(w * 0.67); x++) {
+    let s = 0, n = 0;
+    for (let k = -r; k <= r; k++) { const v = col[x + k]; if (v !== undefined) { s += v; n++; } }
+    // leichte Bevorzugung der Mitte
+    const v = s / n + Math.abs(x - w / 2) / w * 40;
+    if (v < bv) { bv = v; best = x; }
+  }
+  return best / w;
+}
+
+// Zwei Seiten einer Doppelseite erkennen: je Hälfte eine eigene Seitenerkennung.
+// Ergebnis: [linke Ecken, rechte Ecken] in Anteilen des Gesamtbilds.
+export function detectSpread(canvas) {
+  const gx = findGutter(canvas);
+  const W = canvas.width, H = canvas.height;
+  const ov = Math.round(W * 0.03);
+  const halves = [[0, Math.min(W, Math.round(gx * W) + ov)], [Math.max(0, Math.round(gx * W) - ov), W]];
+  return halves.map(([a, b]) => {
+    const c = document.createElement('canvas');
+    c.width = b - a; c.height = H;
+    c.getContext('2d').drawImage(canvas, a, 0, b - a, H, 0, 0, b - a, H);
+    const q = detectCorners(c);
+    releaseCanvas(c);
+    return q.map(([x, y]) => [(a + x * (b - a)) / W, y]);
+  });
 }

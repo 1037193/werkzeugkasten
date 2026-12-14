@@ -1,6 +1,6 @@
 // Service Worker: macht die App offline nutzbar.
 // Bei jeder Änderung an der App VERSION erhöhen, damit das iPhone die neue Version lädt.
-const VERSION = 'v1.5.0';
+const VERSION = 'v1.6.0';
 const CACHE = `werkzeugkasten-${VERSION}`;
 const FILES = [
   './',
@@ -25,6 +25,7 @@ const FILES = [
   'js/dewarp.js',
   'js/spell.js',
   'js/learn.js',
+  'js/docx.js',
   'data/woerter-de.txt',
 ];
 
