@@ -163,8 +163,9 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
 }
 
 // ---------- Seitenzahl ----------
-// Sucht eine alleinstehende Zahl in der ersten oder letzten Zeile der Seite (z. B. „125“ oder „— 12 —“).
-// Gibt die Zahl zurück und das Erkennungsergebnis ohne diese Zeile.
+// Sucht die Seitenzahl am oberen und unteren Seitenrand: allein stehend („125“, „— 12 —“) oder in einer
+// Kopf-/Fußzeile neben dem Kolumnentitel („96      Gemüse.“). Gibt die Zahl zurück und das
+// Erkennungsergebnis ohne diese Zeile(n).
 const DIGITLIKE = { ')': '1', 'j': '1', 'J': '1', 'l': '1', 'I': '1', 'i': '1', '|': '1', 'O': '0', 'o': '0', 'S': '5', 'B': '8' };
 
 function asNumber(token) {
@@ -178,22 +179,56 @@ function asNumber(token) {
 
 export function extractPageNumber(ocr) {
   const paras = (ocr.paras || []).map((p) => ({ ...p, lines: p.lines.slice() }));
-  const candidates = [];
-  // die ersten und letzten zwei Zeilen der Seite prüfen (darunter kann Randgekritzel stehen)
+  const done = (n, remove, header = '') => {
+    // Zeilen von hinten entfernen, damit die Indizes stimmen
+    remove.sort((x, y) => x.pi - y.pi || y.li - x.li);
+    for (const { pi, li } of remove) paras[pi].lines.splice(li, 1);
+    return { number: n, header, ocr: { ...ocr, paras: paras.filter((p) => p.lines.length) } };
+  };
+  // Störzeichen vom Seitenrand (kurz und unsicher) nicht mitzählen
+  const clean = (line) => line.words.filter((w) => w[0] && /[\p{L}\d]/u.test(w[0]) && !(w[1] < 60 && w[0].length <= 3 && !/\d/.test(w[0])));
   const all = [];
-  paras.forEach((p, pi) => p.lines.forEach((_, li) => all.push({ pi, li })));
-  const pick = [all[0], all[all.length - 1], all[1], all[all.length - 2]];
-  for (const c of pick) if (c && !candidates.includes(c)) candidates.push(c);
-  for (const { pi, li } of candidates) {
-    const line = paras[pi] && paras[pi].lines[li];
-    if (!line) continue;
-    // Störzeichen vom Seitenrand (kurz und unsicher) nicht mitzählen
-    const words = line.words.filter((w) => w[0] && /[\p{L}\d]/u.test(w[0]) && !(w[1] < 60 && w[0].length <= 3 && !/\d/.test(w[0]))).map((w) => w[0]);
-    if (words.length !== 1) continue;
-    const n = asNumber(words[0]);
-    if (n == null) continue;
-    paras[pi].lines.splice(li, 1);
-    return { number: n, ocr: { ...ocr, paras: paras.filter((p) => p.lines.length) } };
+  paras.forEach((p, pi) => p.lines.forEach((line, li) => all.push({ pi, li, line, box: line.box && line.box.length === 4 ? line.box : null })));
+  if (!all.length) return { number: null, header: '', ocr };
+
+  // Kandidaten: Zeilen am oberen und unteren Seitenrand, die äußersten zuerst.
+  // Mit Positionsangaben nach Lage im Bild, sonst nach Lesereihenfolge.
+  let cands;
+  const boxed = all.filter((e) => e.box);
+  let medH = 0;
+  if (boxed.length >= 3) {
+    const hs = boxed.map((e) => e.box[3] - e.box[1]).sort((x, y) => x - y);
+    medH = hs[hs.length >> 1];
+    const top = Math.min(...boxed.map((e) => e.box[1])), bot = Math.max(...boxed.map((e) => e.box[3]));
+    const edge = (e) => Math.min(e.box[1] - top, bot - e.box[3]);
+    cands = boxed.filter((e) => edge(e) <= medH * 2.8).sort((x, y) => edge(x) - edge(y));
+  } else {
+    cands = [all[0], all[all.length - 1], all[1], all[all.length - 2]].filter((c, i, arr) => c && arr.indexOf(c) === i);
   }
-  return { number: null, ocr };
+  const sameRow = (a, b) => a.box && b.box && Math.min(a.box[3], b.box[3]) - Math.max(a.box[1], b.box[1]) > 0.5 * Math.min(a.box[3] - a.box[1], b.box[3] - b.box[1]);
+
+  for (const c of cands) {
+    const words = clean(c.line);
+    // 1) Zeile besteht nur aus der Zahl („95“, „– 95 –“)
+    if (words.length === 1) {
+      const n = asNumber(words[0][0]);
+      if (n == null) continue;
+      // Kolumnentitel in derselben Zeile, aber als eigene Zeile erkannt (z. B. „96      Gemüse.“)
+      const mates = cands.filter((o) => o !== c && sameRow(o, c) && clean(o.line).length <= 5);
+      const header = mates.map((o) => o.line.words.map((w) => w[0]).join(' ')).join(' ');
+      return done(n, [c, ...mates], header);
+    }
+    // 2) Kopf- oder Fußzeile mit Text und Zahl am Rand („96      Gemüse.“ / „Gemüse.      97“)
+    if (words.length >= 2 && words.length <= 7 && medH) {
+      for (const [num, next] of [[words[0], words[1]], [words[words.length - 1], words[words.length - 2]]]) {
+        const n = asNumber(num[0]);
+        if (n == null || num[2] == null || next[2] == null) continue;
+        const gap = num === words[0] ? next[2] - num[4] : num[2] - next[4];
+        if (gap < medH * 1.5) continue; // normaler Wortabstand: Text, keine Seitenzahl
+        const rest = words.filter((w) => w !== num).map((w) => w[0]).join(' ');
+        return done(n, [c], rest);
+      }
+    }
+  }
+  return { number: null, header: '', ocr };
 }

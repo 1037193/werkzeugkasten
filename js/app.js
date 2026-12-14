@@ -4,7 +4,7 @@ import * as dewarp from './dewarp.js';
 import * as spell from './spell.js';
 import * as learn from './learn.js';
 import { bookDocx } from './docx.js';
-import { modernize } from './modernize.js';
+import { modernize, extractPageNumber } from './modernize.js';
 import { installGlobalHandlers, logError, readLog, clearLog } from './log.js';
 import { runSelfTest, isStandalone } from './selftest.js';
 import {
@@ -13,7 +13,7 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas, encodeBinaryPng, shrinkImage,
 } from './image.js';
 
-export const APP_VERSION = '1.9.0';
+export const APP_VERSION = '1.10.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -707,6 +707,7 @@ async function viewBook(id) {
       { label: 'Text kopieren', value: 'copy' },
       { label: settings.pageMarkers ? 'Seitenangaben im Export: an' : 'Seitenangaben im Export: aus', value: 'markers' },
       { label: `Gelernte Korrekturen (${learn.count(book)})`, value: 'learned' },
+      ...(allP.some((p) => !p.label && p.status === 'done') ? [{ label: `Seitenzahlen suchen (${allP.filter((p) => !p.label && p.status === 'done').length} ohne Zahl)`, value: 'pnum' }] : []),
       ...(imgBytes ? [{ label: `Speicher freigeben (Seitenbilder: ${mb(imgBytes)})`, value: 'dropImages' }] : []),
       { label: 'Umbenennen', value: 'rename' },
       { label: 'Buch löschen', value: 'delete', danger: true },
@@ -718,6 +719,12 @@ async function viewBook(id) {
       return;
     }
     if (choice === 'learned') { location.hash = `#/learned/${id}`; return; }
+    if (choice === 'pnum') {
+      const n = await findMissingPageNumbers(id);
+      toast(n ? `${n} ${n === 1 ? 'Seitenzahl' : 'Seitenzahlen'} gefunden` : 'Keine weiteren Seitenzahlen gefunden – bitte von Hand eintragen (Seite → ⋯ → Seitenzahl ändern)', 3500);
+      route();
+      return;
+    }
     if (choice === 'dropImages') {
       const checked = withImg.filter(isChecked);
       const cBytes = checked.reduce((s, p) => s + (p.image.size || 0), 0);
@@ -756,6 +763,27 @@ async function viewBook(id) {
       share({ title: book.title, text, asFile: choice === 'file' });
     }
   };
+}
+
+// ---------- Seitenzahlen nachträglich suchen ----------
+// Für Seiten ohne Seitenzahl (z. B. Zahl in der Kopfzeile, die ältere Versionen nicht erkannten).
+// Unbearbeitete Seiten verlieren dabei auch die Kopfzeile im Text.
+async function findMissingPageNumbers(bookId = null) {
+  let found = 0;
+  const books = new Map((await db.listBooks()).map((b) => [b.id, b]));
+  for (const p of await db.allPages()) {
+    if ((bookId && p.bookId !== bookId) || p.label || p.status !== 'done' || !p.ocr || p.betterOf) continue;
+    const r = extractPageNumber(p.ocr);
+    if (r.number == null) continue;
+    p.label = String(r.number);
+    if (!p.edited) {
+      p.ocr = r.ocr;
+      setConversion(p, await remodernize(p.ocr, books.get(p.bookId)));
+    }
+    await db.savePage(p, { keepTime: true });
+    found++;
+  }
+  return found;
 }
 
 // ---------- Fehlerprotokoll ----------
@@ -2105,6 +2133,15 @@ ocr.onUpdate(async (ev) => {
 window.addEventListener('hashchange', route);
 route();
 setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000);
+if (!localStorage.getItem('pnum2')) {
+  setTimeout(async () => {
+    try {
+      const n = await findMissingPageNumbers();
+      localStorage.setItem('pnum2', '1');
+      if (n) { toast(`${n} ${n === 1 ? 'Seitenzahl' : 'Seitenzahlen'} in Kopf- oder Fußzeilen nachträglich gefunden`, 4000); route(); }
+    } catch (e) { logError('seitenzahl', e); }
+  }, 1500);
+}
 setTimeout(async () => {
   for (const p of await db.allPages()) if (p.betterOf && (p.status === 'done' || p.status === 'error')) await resolveCandidate(p).catch((e) => logError('zweitfoto', e));
 }, 2500);

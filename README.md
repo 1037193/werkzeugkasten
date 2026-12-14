@@ -29,6 +29,7 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 - Speicher freigeben: Bilder geprüfter Seiten, alle Bilder eines Buchs oder einzelner Seiten löschen (Text bleibt)
 - Erinnerung an die Datensicherung mit „Jetzt sichern“ direkt auf der Startseite
 - Noch ein Foto einer Seite: die App vergleicht und behält das bessere Ergebnis (auch bei doppelt gescannten Seiten)
+- Seitenzahl oben und unten: allein stehend oder in der Kopf-/Fußzeile neben dem Kolumnentitel (der aus dem Text entfernt wird)
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau
