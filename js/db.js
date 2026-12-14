@@ -77,24 +77,81 @@ export async function touchBook(id) {
 }
 
 // ---------- Seiten ----------
+// Seitenbilder werden als reine Bytes (ArrayBuffer) gespeichert, nicht als Blob:
+// Safari auf dem iPhone kann einen Blob, der aus der Datenbank gelesen wurde,
+// manchmal nicht erneut speichern („Error preparing Blob/File data to be stored
+// in object store“). Nach außen bleibt page.image ein Blob.
+function fromRecord(rec) {
+  if (rec && rec.imgData) {
+    rec.image = new Blob([rec.imgData], { type: rec.imgType || 'image/png' });
+    delete rec.imgData;
+    delete rec.imgType;
+  }
+  return rec;
+}
+
+async function toRecord(page) {
+  const { image, ...rec } = page;
+  delete rec.imgData;
+  delete rec.imgType;
+  if (image instanceof Blob) {
+    try {
+      rec.imgData = await image.arrayBuffer();
+      rec.imgType = image.type || 'image/png';
+    } catch (e) {
+      // Bild nicht mehr lesbar: lieber ohne Bild speichern als den Text verlieren
+      delete page.image;
+      console.warn('Seitenbild nicht lesbar, wird verworfen', e);
+    }
+  }
+  return rec;
+}
+
 export async function listPages(bookId) {
   const idx = (await store('pages')).index('bookId');
-  const pages = await wrap(idx.getAll(bookId));
+  const pages = (await wrap(idx.getAll(bookId))).map(fromRecord);
   return pages.sort((a, b) => a.order - b.order);
 }
 
 export async function allPages() {
-  return wrap((await store('pages')).getAll());
+  return (await wrap((await store('pages')).getAll())).map(fromRecord);
 }
 
 export async function getPage(id) {
-  return wrap((await store('pages')).get(id));
+  return fromRecord(await wrap((await store('pages')).get(id)));
 }
 
 export async function savePage(page, { keepTime = false } = {}) {
   if (!keepTime || !page.updatedAt) page.updatedAt = Date.now();
-  await wrap((await store('pages', 'readwrite')).put(page));
+  const rec = await toRecord(page); // vor dem Öffnen der Transaktion (sonst läuft sie ab)
+  await wrap((await store('pages', 'readwrite')).put(rec));
   return page;
+}
+
+// Einmalig: ältere Seiten mit Blob-Bild auf Bytes umstellen. Gibt die Zahl zurück.
+export async function migrateImages() {
+  const ids = (await wrap((await store('pages')).getAll()))
+    .filter((r) => r.image instanceof Blob).map((r) => r.id);
+  let n = 0;
+  for (const id of ids) {
+    const old = await wrap((await store('pages')).get(id));
+    if (!old || !(old.image instanceof Blob)) continue;
+    let bytes = null;
+    try { bytes = await old.image.arrayBuffer(); } catch (e) { console.warn('Seitenbild nicht lesbar', id, e); }
+    // Nur schreiben, wenn die Seite inzwischen nicht anderweitig gespeichert wurde
+    const db = await open();
+    const tx = db.transaction('pages', 'readwrite');
+    const st = tx.objectStore('pages');
+    const cur = await wrap(st.get(id));
+    if (cur && cur.image instanceof Blob && cur.updatedAt === old.updatedAt) {
+      delete cur.image;
+      if (bytes) { cur.imgData = bytes; cur.imgType = old.image.type || 'image/png'; }
+      st.put(cur);
+      n++;
+    }
+    await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); });
+  }
+  return n;
 }
 
 export async function deletePage(id) {
@@ -103,7 +160,7 @@ export async function deletePage(id) {
 
 export async function pagesByStatus(status) {
   const idx = (await store('pages')).index('status');
-  const pages = await wrap(idx.getAll(status));
+  const pages = (await wrap(idx.getAll(status))).map(fromRecord);
   return pages.sort((a, b) => a.createdAt - b.createdAt);
 }
 
@@ -115,7 +172,7 @@ export async function nextOrder(bookId) {
 // ---------- Sicherung ----------
 export async function exportAll() {
   const books = await listBooks();
-  const pages = (await allPages()).map(({ image, ...rest }) => rest);
+  const pages = (await allPages()).map(({ image, imgData, imgType, ...rest }) => rest);
   return { app: 'werkzeugkasten', version: 1, exportedAt: new Date().toISOString(), books, pages };
 }
 

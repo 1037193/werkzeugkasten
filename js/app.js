@@ -13,7 +13,7 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas, encodeBinaryPng, shrinkImage,
 } from './image.js';
 
-export const APP_VERSION = '1.10.0';
+export const APP_VERSION = '1.10.1';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -315,18 +315,32 @@ function ask({ title, message = '', input = null, media = null, focus = true, bu
       ${input ? `<input class="dialog-input" value="${esc(input.value || '')}" placeholder="${esc(input.placeholder || '')}"
         ${input.numeric ? 'inputmode="numeric" pattern="[0-9]*"' : ''} enterkeyhint="done" autocomplete="off">` : ''}
       <div class="dialog-buttons ${buttons.length > 2 ? 'stacked' : ''}">
-        ${buttons.map((b, i) => `<button type="${b.primary ? 'submit' : 'button'}" data-i="${i}" class="btn ${b.primary ? 'primary' : ''} ${b.danger ? 'danger' : ''}">${esc(b.label)}</button>`).join('')}
+        ${buttons.map((b, i) => `<button type="button" data-i="${i}" class="btn ${b.danger ? 'danger' : ''}">${esc(b.label)}</button>`).join('')}
       </div></form>`;
     const form = el.querySelector('form');
     const field = el.querySelector('.dialog-input');
+    // primary: true = immer hervorgehoben; 'same' / 'changed' = nur solange das
+    // Eingabefeld unverändert bzw. geändert ist (der hervorgehobene Knopf ist
+    // immer der, den man in dieser Lage drücken will)
+    const initial = field ? field.value.trim() : '';
+    const current = () => {
+      const changed = field && field.value.trim() !== initial;
+      return buttons.find((b) => b.primary === true || b.primary === (changed ? 'changed' : 'same')) || null;
+    };
+    const paint = () => {
+      const cur = current();
+      el.querySelectorAll('.dialog-buttons .btn').forEach((btn) => btn.classList.toggle('primary', buttons[Number(btn.dataset.i)] === cur));
+    };
+    paint();
+    if (field) field.addEventListener('input', paint);
     if (media) form.insertBefore(media, form.querySelector('h3') ? form.querySelector('h3').nextSibling : form.firstChild);
     const done = (b) => {
       el.remove();
       if (!b || b.value == null) return resolve(null);
       resolve(field ? { value: b.value, text: field.value.trim() } : b.value);
     };
-    form.onsubmit = (e) => { e.preventDefault(); done(buttons.find((b) => b.primary)); };
-    el.querySelectorAll('button[type="button"]').forEach((btn) => { btn.onclick = () => done(buttons[Number(btn.dataset.i)]); });
+    form.onsubmit = (e) => { e.preventDefault(); const cur = current(); if (cur) done(cur); };
+    el.querySelectorAll('.dialog-buttons .btn').forEach((btn) => { btn.onclick = () => done(buttons[Number(btn.dataset.i)]); });
     el.addEventListener('click', (e) => { if (e.target === el) done(null); });
     document.body.appendChild(el);
     if (field && focus) { field.focus(); field.select(); }
@@ -1418,9 +1432,9 @@ async function wordDialog(page, span, { review = false, progress = '' } = {}) {
   const media = await cropMedia(page, span.boxes);
   const unsure = span.u >= 0;
   const buttons = review
-    ? [{ label: 'Übernehmen', value: 'fix', primary: true }, { label: 'Passt so', value: 'keep' }, { label: 'Überspringen', value: 'skip' }]
-    : unsure ? [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }]
-      : [CANCEL, { label: 'Übernehmen', value: 'fix', primary: true }];
+    ? [{ label: 'Passt so', value: 'keep', primary: 'same' }, { label: 'Übernehmen', value: 'fix', primary: 'changed' }, { label: 'Überspringen', value: 'skip' }]
+    : unsure ? [{ label: 'Passt so', value: 'keep', primary: 'same' }, { label: 'Übernehmen', value: 'fix', primary: 'changed' }]
+      : [{ ...CANCEL, primary: 'same' }, { label: 'Übernehmen', value: 'fix', primary: 'changed' }];
   return ask({ title: progress || (unsure ? 'Unsicheres Wort' : 'Wort korrigieren'), media, focus: false,
     message: `…${before}[ ${t.slice(a, b)} ]${after}…`, input: { value: t.slice(a, b) }, buttons });
 }
@@ -1431,6 +1445,7 @@ async function correctWord(page, book, spanOrIndex, opts = {}) {
   const r = await wordDialog(page, span, opts);
   if (!r || r.value === 'skip') return r && r.value === 'skip' ? 'skip' : false;
   if (r.value === 'fix' && !r.text) return false;
+  if (r.value === 'fix' && r.text === page.text.slice(span.a, span.b)) r.value = 'keep'; // unverändert = bestätigt
   await applyWord(page, book, span, r.value === 'keep' ? null : r.text, { offer: !opts.review });
   return true;
 }
@@ -2132,7 +2147,9 @@ ocr.onUpdate(async (ev) => {
 });
 window.addEventListener('hashchange', route);
 route();
-setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000);
+// Seitenbilder als Bytes statt Blob speichern (Safari-Fehler beim erneuten Speichern), danach verkleinern
+db.migrateImages().catch((e) => logError('bild-umstellung', e))
+  .finally(() => setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000));
 if (!localStorage.getItem('pnum2')) {
   setTimeout(async () => {
     try {
