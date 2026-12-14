@@ -13,7 +13,7 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.7.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -24,11 +24,93 @@ const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: f
 function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); applyTextSize(); }
 function applyTextSize() { document.documentElement.style.setProperty('--text-size', `${settings.textSize}px`); }
 applyTextSize();
+// Sichtbarer Bereich (ohne Tastatur): Dialoge bleiben darin, nichts verschwindet hinter der Tastatur
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const upd = () => {
+    document.documentElement.style.setProperty('--vv-h', `${vv.height}px`);
+    document.documentElement.style.setProperty('--vv-top', `${vv.offsetTop}px`);
+  };
+  vv.addEventListener('resize', upd);
+  vv.addEventListener('scroll', upd);
+  upd();
+}
 
 // Erkennungsergebnis erneut in Text umwandeln (mit Wörterbuch, falls eingeschaltet)
 async function remodernize(ocrResult, book) {
   if (settings.spell) await spell.ready().catch((e) => logError('wortliste', e));
   return modernize(ocrResult, { flow: settings.flow, spell: settings.spell ? spell : null, learned: book ? learn.context(book) : null });
+}
+
+// ---------- Textpositionen (unsichere Wörter, Markierungen, Wortrahmen) ----------
+// text[a,b) wurde durch n Zeichen ersetzt: alle Positionsangaben der Seite nachziehen
+function spliceSpans(page, a, b, n) {
+  const d = n - (b - a);
+  const keep = (u) => u[1] <= a || u[0] >= b;
+  const mv = (u) => (u[0] >= b ? [u[0] + d, u[1] + d, ...u.slice(2)] : u);
+  page.uncertain = (page.uncertain || []).filter(keep).map(mv);
+  page.marks = (page.marks || []).filter(keep).map(mv);
+  if (page.wmap) {
+    const w = page.wmap.slice();
+    for (let k = 0; k < w.length; k += 6) {
+      const s0 = w[k], e0 = w[k + 1];
+      if (e0 <= a && !(e0 === a && s0 === a)) continue;
+      if (s0 >= b) { w[k] = s0 + d; w[k + 1] = e0 + d; continue; }
+      w[k] = Math.min(s0, a);
+      w[k + 1] = e0 >= b ? e0 + d : a + n;
+    }
+    page.wmap = w;
+  }
+}
+
+// Unterschied zweier Texte als ein zusammenhängender Bereich: [a, b) im alten Text → n Zeichen
+function textDiff(o, t) {
+  const m = Math.min(o.length, t.length);
+  let p = 0;
+  while (p < m && o[p] === t[p]) p++;
+  let q = 0;
+  while (q < m - p && o[o.length - 1 - q] === t[t.length - 1 - q]) q++;
+  return [p, o.length - q, t.length - q - p];
+}
+
+// Wortgrenzen um eine Position (Leerzeichen/Zeilenumbruch trennen)
+function wordBounds(text, a, b = a) {
+  while (a > 0 && !/\s/.test(text[a - 1])) a--;
+  while (b < text.length && !/\s/.test(text[b])) b++;
+  return [a, b];
+}
+
+// Rahmen im Seitenbild für einen Textbereich
+function boxesFor(page, a, b) {
+  const out = [], w = page.wmap || [];
+  for (let k = 0; k < w.length; k += 6) if (w[k] < b && w[k + 1] > a) out.push(w.slice(k + 2, k + 6));
+  return out;
+}
+
+// Bestätigte/geänderte Wörter nach erneuter Umwandlung wiederfinden
+function reanchor(marks, oldText, newText) {
+  const out = [];
+  for (const m of marks || []) {
+    const word = oldText.slice(m[0], m[1]);
+    if (!word) continue;
+    const guess = Math.round(m[0] * newText.length / Math.max(1, oldText.length));
+    let best = -1, from = 0;
+    for (;;) {
+      const i = newText.indexOf(word, from);
+      if (i < 0) break;
+      if (best < 0 || Math.abs(i - guess) < Math.abs(best - guess)) best = i;
+      from = i + 1;
+    }
+    if (best >= 0 && Math.abs(best - guess) < 400) out.push([best, best + word.length, m[2]]);
+  }
+  return out;
+}
+
+// Ergebnis einer (erneuten) Umwandlung übernehmen; bestätigte Wörter bleiben erhalten
+function setConversion(page, r, { keepMarks = true } = {}) {
+  const marks = keepMarks ? reanchor(page.marks, page.text || '', r.text) : [];
+  const free = (u) => !marks.some((m) => m[0] < u[1] && u[0] < m[1]);
+  Object.assign(page, { text: r.text, uncertain: r.uncertain.filter(free), headings: r.headings, wmap: r.wmap, marks });
 }
 
 // Gelerntes auf andere, unbearbeitete Seiten des Buchs anwenden
@@ -39,7 +121,7 @@ async function reapplyBook(book, exceptId, onlyWith = null) {
     if (onlyWith && !onlyWith.some((w) => learn.occurrences([p], w))) continue;
     const r = await remodernize(p.ocr, book);
     if (r.text === p.text && JSON.stringify(r.uncertain) === JSON.stringify(p.uncertain)) continue;
-    Object.assign(p, { text: r.text, uncertain: r.uncertain, headings: r.headings });
+    setConversion(p, r);
     await db.savePage(p);
     n++;
   }
@@ -117,11 +199,18 @@ function layout({ title, back, actions = '', body, cls = '' }) {
   return $app.querySelector('main');
 }
 
+// Hinweise stapeln sich übereinander statt sich zu verdecken
+function toastHost() {
+  let h = document.getElementById('toasts');
+  if (!h) { h = document.createElement('div'); h.id = 'toasts'; document.body.appendChild(h); }
+  return h;
+}
+
 function toast(msg, ms = 2200) {
   const t = document.createElement('div');
   t.className = 'toast';
   t.textContent = msg;
-  document.body.appendChild(t);
+  toastHost().appendChild(t);
   setTimeout(() => t.classList.add('show'));
   setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, ms);
 }
@@ -131,7 +220,7 @@ function actionToast(msg, actions, ms = 8000) {
   const t = document.createElement('div');
   t.className = 'toast undo action';
   t.innerHTML = `<span>${esc(msg)}</span>${actions.map((a, i) => `<button data-i="${i}">${esc(a.label)}</button>`).join('')}`;
-  document.body.appendChild(t);
+  toastHost().appendChild(t);
   setTimeout(() => t.classList.add('show'));
   const hide = () => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
   const timer = setTimeout(hide, ms);
@@ -144,7 +233,7 @@ function undoToast(msg, onUndo, ms = 5000) {
   const t = document.createElement('div');
   t.className = 'toast undo';
   t.innerHTML = `<span>${esc(msg)}</span><button>Rückgängig</button>`;
-  document.body.appendChild(t);
+  toastHost().appendChild(t);
   setTimeout(() => t.classList.add('show'));
   const hide = () => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
   const timer = setTimeout(hide, ms);
@@ -180,7 +269,7 @@ function sheet(title, items) {
 
 // Eigener Dialog mit klar beschrifteten Knöpfen (statt „OK/Abbrechen“ der Systemdialoge)
 // Ergebnis: Wert des gewählten Knopfs (bei Eingabefeld: { value, text }) oder null.
-function ask({ title, message = '', input = null, media = null, buttons = [{ label: 'OK', value: true, primary: true }] }) {
+function ask({ title, message = '', input = null, media = null, focus = true, buttons = [{ label: 'OK', value: true, primary: true }] }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'dialog-wrap';
@@ -204,7 +293,7 @@ function ask({ title, message = '', input = null, media = null, buttons = [{ lab
     el.querySelectorAll('button[type="button"]').forEach((btn) => { btn.onclick = () => done(buttons[Number(btn.dataset.i)]); });
     el.addEventListener('click', (e) => { if (e.target === el) done(null); });
     document.body.appendChild(el);
-    if (field) { field.focus(); field.select(); }
+    if (field && focus) { field.focus(); field.select(); }
   });
 }
 const CANCEL = { label: 'Abbrechen', value: null };
@@ -372,7 +461,7 @@ function headingRanges(text, headings = []) {
   return out.sort((a, b) => a[0] - b[0]);
 }
 
-function highlight(text, { uncertain = [], query = '', headings = [] } = {}) {
+function highlight(text, { uncertain = [], marks = [], query = '', headings = [] } = {}) {
   // Einfüge-Ereignisse: Überschriften umschließen ggf. markierte Wörter
   const ev = [];
   for (const [a, b] of headingRanges(text, headings)) { ev.push([a, 1, '<strong class="hd">']); ev.push([b, -1, '</strong>']); }
@@ -385,6 +474,13 @@ function highlight(text, { uncertain = [], query = '', headings = [] } = {}) {
       ev.push([a, 2, `<mark class="unsure" data-u="${i}"${raw ? ` data-raw="${esc(raw)}"` : ''}>`]);
       ev.push([b, -2, '</mark>']);
       pos = b;
+    }
+  }
+  if (settings.markUncertain) {
+    for (const [a, b, kind] of marks || []) {
+      if (b > text.length || a >= b) continue;
+      ev.push([a, 2, `<mark class="${kind === 'fix' ? 'fixed' : 'ok'}">`]);
+      ev.push([b, -2, '</mark>']);
     }
   }
   // Schließen vor Öffnen; außen (Überschrift) zuerst öffnen, zuletzt schließen
@@ -1038,19 +1134,21 @@ function pageBitmap(page) {
   return bitmaps.get(page.id);
 }
 
-// Ausschnitt rund um ein Wort (bei Silbentrennung beide Zeilenstücke untereinander)
-async function wordCrop(page, boxes) {
+// Ausschnitt rund um ein Wort (bei Silbentrennung beide Zeilenstücke untereinander).
+// wide = ganze Zeile statt enger Umgebung.
+async function wordCrop(page, boxes, wide = false) {
   if (!boxes || !boxes.length || !page.image) return null;
   let bmp;
   try { bmp = await pageBitmap(page); } catch { return null; }
   if (!bmp) return null;
   const parts = boxes.map(([x0, y0, x1, y1]) => {
     const h = Math.max(12, y1 - y0);
-    const sx = Math.max(0, Math.round(x0 - h * 6)), ex = Math.min(bmp.width, Math.round(x1 + h * 6));
-    const sy = Math.max(0, Math.round(y0 - h * 0.9)), ey = Math.min(bmp.height, Math.round(y1 + h * 0.9));
+    const side = wide ? bmp.width : h * 2.2;
+    const sx = Math.max(0, Math.round(x0 - side)), ex = Math.min(bmp.width, Math.round(x1 + side));
+    const sy = Math.max(0, Math.round(y0 - h * (wide ? 1.2 : 0.6))), ey = Math.min(bmp.height, Math.round(y1 + h * (wide ? 1.2 : 0.6)));
     return { sx, sy, w: ex - sx, h: ey - sy, box: [x0, y0, x1, y1] };
   });
-  const W = Math.max(...parts.map((p) => p.w)), gap = 6;
+  const W = Math.max(...parts.map((p) => p.w)), gap = 8;
   const c = document.createElement('canvas');
   c.width = W; c.height = parts.reduce((s, p) => s + p.h, 0) + gap * (parts.length - 1);
   const ctx = c.getContext('2d');
@@ -1062,48 +1160,89 @@ async function wordCrop(page, boxes) {
     ctx.fillRect(p.box[0] - p.sx - 3, p.box[1] - p.sy - 3 + y, p.box[2] - p.box[0] + 6, p.box[3] - p.box[1] + 6);
     y += p.h + gap;
   }
-  c.className = 'word-crop';
+  c.className = 'word-crop' + (wide ? ' wide' : '');
   return c;
 }
 
-// Dialog für ein unsicheres Wort. Ergebnis: { value: 'keep'|'fix'|'skip', text } oder null
-async function wordDialog(page, i, { review = false, progress = '' } = {}) {
+// Ausschnitt mit Umschalter „mehr/weniger Umgebung“
+async function cropMedia(page, boxes) {
+  const narrow = await wordCrop(page, boxes);
+  if (!narrow) return null;
+  const box = document.createElement('div');
+  box.className = 'crop-box';
+  const hint = document.createElement('div');
+  hint.className = 'crop-hint';
+  let wide = null, isWide = false;
+  const show = () => {
+    box.replaceChildren(isWide ? wide : narrow, hint);
+    hint.textContent = isWide ? 'Tippen: Wort vergrößern' : 'Tippen: ganze Zeile zeigen';
+  };
+  box.onclick = async () => {
+    if (!wide) wide = await wordCrop(page, boxes, true);
+    if (!wide) return;
+    isWide = !isWide;
+    show();
+  };
+  show();
+  return box;
+}
+
+// Wort auf der Seite: { a, b, raw, boxes, u } – u = Index in page.uncertain oder -1
+function uncertainSpan(page, i) {
   const u = page.uncertain[i];
-  const [a, b] = u;
+  return { a: u[0], b: u[1], raw: u[2] || '', boxes: u[3] && u[3].length ? u[3] : boxesFor(page, u[0], u[1]), u: i };
+}
+function wordSpanAt(page, off) {
+  const t = page.text || '';
+  const i = (page.uncertain || []).findIndex((u) => u[0] <= off && off <= u[1]);
+  if (i >= 0) return uncertainSpan(page, i);
+  const [a, b] = wordBounds(t, off);
+  if (a >= b) return null;
+  return { a, b, raw: '', boxes: boxesFor(page, a, b), u: -1 };
+}
+
+// Dialog für ein Wort. Ergebnis: { value: 'keep'|'fix'|'skip', text } oder null
+async function wordDialog(page, span, { review = false, progress = '' } = {}) {
+  const { a, b } = span;
   const t = page.text;
   const before = t.slice(Math.max(0, a - 40), a).replace(/\s+/g, ' ');
   const after = t.slice(b, b + 40).replace(/\s+/g, ' ');
-  const media = await wordCrop(page, u[3]);
+  const media = await cropMedia(page, span.boxes);
+  const unsure = span.u >= 0;
   const buttons = review
     ? [{ label: 'Übernehmen', value: 'fix', primary: true }, { label: 'Passt so', value: 'keep' }, { label: 'Überspringen', value: 'skip' }]
-    : [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }];
-  return ask({ title: progress || 'Wort korrigieren', media, message: `…${before}[ ${t.slice(a, b)} ]${after}…`, input: { value: t.slice(a, b) }, buttons });
+    : unsure ? [{ label: 'Passt so', value: 'keep' }, { label: 'Übernehmen', value: 'fix', primary: true }]
+      : [CANCEL, { label: 'Übernehmen', value: 'fix', primary: true }];
+  return ask({ title: progress || (unsure ? 'Unsicheres Wort' : 'Wort korrigieren'), media, focus: false,
+    message: `…${before}[ ${t.slice(a, b)} ]${after}…`, input: { value: t.slice(a, b) }, buttons });
 }
 
 // Wort korrigieren bzw. bestätigen, daraus lernen, Rückgängig anbieten. true = geändert
-async function correctWord(page, book, i, opts = {}) {
-  const r = await wordDialog(page, i, opts);
+async function correctWord(page, book, spanOrIndex, opts = {}) {
+  const span = typeof spanOrIndex === 'number' ? uncertainSpan(page, spanOrIndex) : spanOrIndex;
+  const r = await wordDialog(page, span, opts);
   if (!r || r.value === 'skip') return r && r.value === 'skip' ? 'skip' : false;
-  await applyWord(page, book, i, r.value === 'keep' ? null : r.text, { offer: !opts.review });
+  if (r.value === 'fix' && !r.text) return false;
+  await applyWord(page, book, span, r.value === 'keep' ? null : r.text, { offer: !opts.review });
   return true;
 }
 
-async function applyWord(page, book, i, newWord, { offer = true } = {}) {
-  const u = page.uncertain[i];
-  const [a, b] = u;
-  const raw = u[2] || '';
+async function applyWord(page, book, span, newWord, { offer = true } = {}) {
+  const { a, b, raw } = span;
   const t = page.text;
   const shown = t.slice(a, b);
   const word = newWord == null ? shown : newWord;
-  const undoPage = { text: page.text, uncertain: page.uncertain, edited: page.edited };
+  if (span.u < 0 && word === shown) return;
+  const undoPage = { text: page.text, uncertain: page.uncertain, marks: page.marks, wmap: page.wmap, edited: page.edited };
   if (book) Object.assign(book, await db.getBook(book.id)); // aktuellen Stand holen
   const undoLearned = book ? JSON.stringify(book.learned || {}) : null;
-  const delta = word.length - (b - a);
+  if (span.u >= 0) page.uncertain = page.uncertain.filter((_, k) => k !== span.u);
   page.text = t.slice(0, a) + word + t.slice(b);
-  page.uncertain = page.uncertain.filter((_, k) => k !== i).map((x) => (x[0] >= b ? [x[0] + delta, x[1] + delta, ...x.slice(2)] : x));
+  spliceSpans(page, a, b, word.length);
+  page.marks = [...page.marks, [a, a + word.length, word === shown ? 'ok' : 'fix']].sort((x, y) => x[0] - y[0]);
   if (word !== shown) page.edited = true;
   await db.savePage(page);
-  undoToast(word === shown ? `„${shown}“ bestätigt` : `„${shown}“ → „${word}“`, async () => {
+  undoToast(word === shown ? `✓ „${shown}“ bestätigt` : `„${shown}“ → „${word}“`, async () => {
     Object.assign(page, undoPage);
     await db.savePage(page);
     if (book) { book.learned = JSON.parse(undoLearned); await db.saveBook(book); }
@@ -1131,6 +1270,84 @@ async function applyWord(page, book, i, newWord, { offer = true } = {}) {
   }
 }
 
+// Zeichenposition im Text eines Elements an einem Bildschirmpunkt
+function textOffsetAt(root, x, y) {
+  let node, off;
+  if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(x, y);
+    if (!r) return -1;
+    node = r.startContainer; off = r.startOffset;
+  } else if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(x, y);
+    if (!p) return -1;
+    node = p.offsetNode; off = p.offset;
+  } else return -1;
+  if (!root.contains(node)) return -1;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let pos = 0;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n === node) return pos + off;
+    pos += n.nodeValue.length;
+  }
+  return -1;
+}
+
+// Seitenbild über dem Text: zoombar, folgt der Leseposition
+function pagePane(page) {
+  const el = document.createElement('div');
+  el.className = 'pane';
+  el.innerHTML = `<div class="pane-scroll"><div class="pane-inner"><img alt="Seitenbild"><div class="pane-hl" hidden></div></div></div>
+    <div class="pane-tools"><button class="pane-btn" data-z="-1" aria-label="Verkleinern">−</button><button class="pane-btn" data-z="1" aria-label="Vergrößern">+</button></div>`;
+  const sc = el.querySelector('.pane-scroll'), inner = el.querySelector('.pane-inner');
+  const img = el.querySelector('img'), hl = el.querySelector('.pane-hl');
+  const url = URL.createObjectURL(page.image);
+  img.src = url;
+  const ZOOMS = [1, 1.5, 2, 3];
+  let zi = Number(localStorage.getItem('paneZoom') || 1);
+  if (!(zi in ZOOMS)) zi = 1;
+  let last = null;
+  const scale = () => (img.naturalWidth ? img.clientWidth / img.naturalWidth : 0);
+  const applyZoom = () => { inner.style.width = `${ZOOMS[zi] * 100}%`; if (last) requestAnimationFrame(() => show(last, true)); };
+  el.querySelectorAll('[data-z]').forEach((b) => {
+    b.onclick = () => { zi = Math.max(0, Math.min(ZOOMS.length - 1, zi + Number(b.dataset.z))); localStorage.setItem('paneZoom', zi); applyZoom(); };
+  });
+  // Zeile zur Textposition hervorheben und in den sichtbaren Bereich holen
+  const show = (box, jump = false) => {
+    last = box;
+    const k = scale();
+    if (!k || !box) return;
+    const [x0, y0, x1, y1] = box;
+    hl.hidden = false;
+    Object.assign(hl.style, { left: `${x0 * k - 4}px`, top: `${y0 * k - 3}px`, width: `${(x1 - x0) * k + 8}px`, height: `${(y1 - y0) * k + 6}px` });
+    const top = y0 * k - sc.clientHeight * 0.3;
+    const left = ZOOMS[zi] > 1 ? Math.max(0, x0 * k - 24) : 0;
+    sc.scrollTo({ top, left, behavior: jump ? 'auto' : 'smooth' });
+  };
+  img.onload = applyZoom;
+  return {
+    el,
+    // Position im Text -> Wort im Bild
+    syncTo(off) {
+      const w = page.wmap || [];
+      let best = -1;
+      for (let k = 0; k < w.length; k += 6) { if (w[k] <= off) best = k; else break; }
+      if (best < 0 && w.length) best = 0;
+      if (best < 0) return;
+      // ganze Zeile: alle Wörter auf derselben Höhe in der Nähe
+      let [x0, y0, x1, y1] = w.slice(best + 2, best + 6);
+      const cy = (y0 + y1) / 2, h = y1 - y0;
+      for (let k = Math.max(0, best - 120); k < Math.min(w.length, best + 126); k += 6) {
+        const m = (w[k + 3] + w[k + 5]) / 2;
+        if (Math.abs(m - cy) < h * 0.5 && Math.abs(w[k] - w[best]) < 200) {
+          x0 = Math.min(x0, w[k + 2]); x1 = Math.max(x1, w[k + 4]); y0 = Math.min(y0, w[k + 3]); y1 = Math.max(y1, w[k + 5]);
+        }
+      }
+      show([x0, y0, x1, y1]);
+    },
+    destroy() { URL.revokeObjectURL(url); },
+  };
+}
+
 // ---------- Einzelne Seite ----------
 async function viewPage(id, params) {
   const page = await db.getPage(id);
@@ -1140,11 +1357,15 @@ async function viewPage(id, params) {
   const idx = pages.findIndex((p) => p.id === id);
   const prev = pages[idx - 1], next = pages[idx + 1];
   const query = params.get('q') || '';
+  // ältere Seiten: Wortrahmen nachträglich bestimmen (nur wenn der Text unverändert ist)
+  if (!page.wmap && page.ocr && !page.edited && page.status === 'done') {
+    try { const r = await remodernize(page.ocr, book); if (r.text === page.text) { page.wmap = r.wmap; await db.savePage(page); } } catch (e) { logError('seite', e); }
+  }
 
   const main = layout({
     title: pageName(page),
     back: `#/book/${page.bookId}`,
-    actions: '<button class="bar-btn" data-action="menu" aria-label="Mehr">⋯</button>',
+    actions: '<button class="bar-btn text-btn" data-action="done" hidden>Fertig</button><button class="bar-btn" data-action="menu" aria-label="Mehr">⋯</button>',
     cls: 'page-view',
     body: `
       <div class="pager">
@@ -1152,12 +1373,66 @@ async function viewPage(id, params) {
         <span class="pager-book">${esc(book ? book.title : '')}</span>
         ${next ? `<a class="btn small" href="#/page/${next.id}">${esc(pageName(next))} ›</a>` : '<span></span>'}
       </div>
+      ${page.image ? `<div class="seg" role="tablist">
+        <button data-split="0" class="${settings.pageSplit ? '' : 'on'}">Nur Text</button>
+        <button data-split="1" class="${settings.pageSplit ? 'on' : ''}">Text + Seitenbild</button>
+      </div>` : ''}
       <div data-role="body"></div>`,
   });
   const $body = main.querySelector('[data-role="body"]');
+  const $done = $app.querySelector('[data-action="done"]');
+  const $menu = $app.querySelector('[data-action="menu"]');
   let editing = false;
+  let pane = null;
+  // Höhe der Kopfzeile für das klebende Seitenbild
+  main.style.setProperty('--bar-h', `${$app.querySelector('.bar').offsetHeight}px`);
+
+  const setPane = (on) => {
+    if (pane) { pane.destroy(); pane.el.remove(); pane = null; }
+    if (on && page.image) { pane = pagePane(page); main.insertBefore(pane.el, $body); }
+    main.classList.toggle('split', !!pane);
+    requestAnimationFrame(syncFromScroll);
+  };
+  main.querySelectorAll('[data-split]').forEach((b) => {
+    b.onclick = () => {
+      settings.pageSplit = b.dataset.split === '1'; saveSettings();
+      main.querySelectorAll('[data-split]').forEach((x) => x.classList.toggle('on', x === b));
+      setPane(settings.pageSplit);
+    };
+  });
+  onCleanup(() => { if (pane) pane.destroy(); });
+
+  // Leseposition -> Seitenbild
+  function syncFromScroll() {
+    if (!pane || editing) return;
+    const art = $body.querySelector('[data-role="text"]');
+    if (!art) return;
+    const r = art.getBoundingClientRect(), pr = pane.el.getBoundingClientRect();
+    const y = Math.min(window.innerHeight - 90, Math.max(r.top + 12, pr.bottom + 16));
+    const off = textOffsetAt(art, r.left + 24, y);
+    if (off >= 0) pane.syncTo(off);
+  }
+  let raf = 0;
+  const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; syncFromScroll(); }); };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onCleanup(() => window.removeEventListener('scroll', onScroll));
+
+  function legendHtml() {
+    if (!settings.markUncertain) return '';
+    const n = (page.uncertain || []).length;
+    const ok = (page.marks || []).filter((m) => m[2] === 'ok').length;
+    const fx = (page.marks || []).filter((m) => m[2] === 'fix').length;
+    const parts = [];
+    if (n) parts.push(`<mark class="unsure">${n} unsicher</mark>`);
+    if (ok) parts.push(`<mark class="ok">${ok} bestätigt</mark>`);
+    if (fx) parts.push(`<mark class="fixed">${fx} geändert</mark>`);
+    return `<p class="legend">${parts.join(' ')}${parts.length ? ' · ' : ''}Wort antippen zum Korrigieren.${n ? ` <a href="#/review/${page.bookId}?page=${page.id}">Nacheinander prüfen ›</a>` : ''}</p>`;
+  }
 
   function renderRead() {
+    editing = false;
+    $done.hidden = true; $menu.hidden = false;
+    main.classList.remove('editing');
     if (page.status === 'queued' || page.status === 'processing') {
       const pr = Math.round((ocr.progressOf(id) || 0) * 100);
       $body.innerHTML = `<div class="center"><div class="spinner"></div><p>${page.status === 'queued' ? 'Wartet auf die Texterkennung …' : `Text wird erkannt … ${pr} %`}</p></div>`;
@@ -1171,18 +1446,29 @@ async function viewPage(id, params) {
       return;
     }
     $body.innerHTML = `
-      ${settings.markUncertain && page.uncertain && page.uncertain.length ? `<p class="legend"><mark class="unsure">${page.uncertain.length} ${page.uncertain.length === 1 ? 'Stelle' : 'Stellen'}</mark> unsicher erkannt – zum Korrigieren antippen. <a href="#/review/${page.bookId}?page=${page.id}">Nacheinander prüfen ›</a></p>` : ''}
-      <article class="text" data-role="text">${highlight(page.text || '', { uncertain: page.uncertain || [], query, headings: page.headings }) || '<i class="muted">Kein Text erkannt.</i>'}</article>
+      ${legendHtml()}
+      <article class="text" data-role="text">${highlight(page.text || '', { uncertain: page.uncertain || [], marks: page.marks || [], query, headings: page.headings }) || '<i class="muted">Kein Text erkannt.</i>'}</article>
       <div class="btn-row sticky-bottom">
         <button class="btn" data-action="share">Teilen</button>
         <button class="btn primary" data-action="edit">Bearbeiten</button>
       </div>`;
     $body.querySelector('[data-action="edit"]').onclick = renderEdit;
-    // Unsicheres Wort antippen -> direkt korrigieren (mit Bildausschnitt, falls vorhanden)
-    $body.querySelector('[data-role="text"]').onclick = async (e) => {
+    // Wort antippen -> korrigieren (mit Bildausschnitt, falls vorhanden)
+    const art = $body.querySelector('[data-role="text"]');
+    art.onclick = async (e) => {
+      if (!page.text) return;
+      if (String(window.getSelection() || '')) return; // Text wird gerade markiert
       const m = e.target.closest('mark.unsure');
-      if (!m) return;
-      const done = await correctWord(page, book, Number(m.dataset.u));
+      let span = null;
+      if (m) span = uncertainSpan(page, Number(m.dataset.u));
+      else {
+        const off = textOffsetAt(art, e.clientX, e.clientY);
+        if (off < 0) return;
+        span = wordSpanAt(page, Math.min(off, page.text.length - 1));
+      }
+      if (!span) return;
+      if (pane) pane.syncTo(span.a);
+      const done = await correctWord(page, book, span);
       if (!done) return;
       const y = window.scrollY;
       renderRead();
@@ -1194,17 +1480,24 @@ async function viewPage(id, params) {
       const hit = $body.querySelector('mark.hit');
       if (hit) hit.scrollIntoView({ block: 'center' });
     }
+    requestAnimationFrame(syncFromScroll);
   }
 
   function renderEdit() {
+    // ungefähr an derselben Stelle weiterlesen
+    const art = $body.querySelector('[data-role="text"]');
+    const ratio = art ? Math.max(0, Math.min(1, (window.scrollY - (art.offsetTop - 80)) / Math.max(1, art.offsetHeight))) : 0;
     editing = true;
+    $done.hidden = false; $menu.hidden = true;
+    main.classList.add('editing');
     $body.innerHTML = `
-      ${page.uncertain && page.uncertain.length ? '<p class="legend">Hinweis: Nach dem freien Bearbeiten verschwinden die gelben Markierungen. Einzelne gelbe Wörter kannst du auch direkt im Text antippen.</p>' : ''}
-      <textarea class="editor" data-role="editor" spellcheck="true" lang="de">${esc(page.text || '')}</textarea>
-      <div class="btn-row sticky-bottom">
-        <button class="btn primary block" data-action="done">Fertig</button>
-      </div>`;
+      <p class="legend">In den Text tippen, um zu schreiben. Mit „Fertig“ oben rechts beenden.</p>
+      <textarea class="editor" data-role="editor" spellcheck="true" lang="de" autocapitalize="sentences">${esc(page.text || '')}</textarea>`;
     const ta = $body.querySelector('[data-role="editor"]');
+    // Feld wächst mit dem Text: gescrollt wird die Seite, so bleibt alles bis zum Ende erreichbar
+    const grow = () => { ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight + 4}px`; };
+    grow();
+    window.scrollTo(0, ta.offsetTop - 80 + ratio * ta.offsetHeight);
     const textAtStart = page.text || '';
     let learnedDone = false;
     const learnEdit = async () => {
@@ -1219,23 +1512,41 @@ async function viewPage(id, params) {
     let timer;
     const save = async () => {
       clearTimeout(timer);
-      if (ta.value !== page.text) {
-        page.text = ta.value;
-        page.edited = true;
-        page.uncertain = []; // Positionen stimmen nach freier Bearbeitung nicht mehr
-        await db.savePage(page);
+      const v = ta.value;
+      if (v === page.text) return;
+      // Positionen (gelbe/grüne/blaue Wörter, Wortrahmen) mitführen statt sie zu verwerfen
+      const [a, b, n] = textDiff(page.text || '', v);
+      page.text = v;
+      spliceSpans(page, a, b, n);
+      let s0 = a, e0 = a + n;
+      while (s0 < e0 && /\s/.test(v[s0])) s0++;
+      while (e0 > s0 && /\s/.test(v[e0 - 1])) e0--;
+      if (s0 < e0 && e0 - s0 < 60 && !v.slice(s0, e0).includes('\n')) {
+        const [wa, wb] = wordBounds(v, s0, e0);
+        page.marks = [...page.marks.filter((m) => m[1] <= wa || m[0] >= wb), [wa, wb, 'fix']].sort((x, y) => x[0] - y[0]);
       }
+      page.edited = true;
+      await db.savePage(page);
     };
-    ta.oninput = () => { clearTimeout(timer); timer = setTimeout(save, 600); };
-    onCleanup(async () => { await save(); await learnEdit(); });
-    $body.querySelector('[data-action="done"]').onclick = async () => {
-      await save(); editing = false; renderRead();
+    ta.oninput = () => { grow(); clearTimeout(timer); timer = setTimeout(save, 600); };
+    // Schreibposition -> Seitenbild
+    const caretSync = () => { if (pane && document.activeElement === ta) pane.syncTo(ta.selectionStart); };
+    ta.addEventListener('keyup', caretSync);
+    ta.addEventListener('click', caretSync);
+    const finish = async () => { await save(); await learnEdit(); };
+    onCleanup(finish);
+    $done.onclick = async () => {
+      ta.blur();
+      await save();
+      const y = window.scrollY;
+      renderRead();
+      window.scrollTo(0, y);
       const pairs = await learnEdit();
       if (book && pairs.length) await offerApply(book, id, pairs);
     };
-    ta.focus();
   }
 
+  setPane(!!settings.pageSplit);
   renderRead();
   const onUndo = (e) => { if (e.detail === id && !editing) renderRead(); };
   window.addEventListener('page-undo', onUndo);
@@ -1252,7 +1563,7 @@ async function viewPage(id, params) {
     }
   }));
 
-  $app.querySelector('[data-action="menu"]').onclick = async () => {
+  $menu.onclick = async () => {
     const items = [
       { label: 'Seitenzahl ändern', value: 'label' },
     ];
@@ -1270,13 +1581,14 @@ async function viewPage(id, params) {
       if (page.edited && !(await ask({ title: 'Neu umwandeln?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
         buttons: [CANCEL, { label: 'Neu umwandeln', value: true, danger: true }] }))) return;
       const r = await remodernize(page.ocr, book);
-      Object.assign(page, { text: r.text, uncertain: r.uncertain, headings: r.headings, edited: false });
+      setConversion(page, r, { keepMarks: false });
+      page.edited = false;
       await db.savePage(page);
       renderRead();
     } else if (c === 'reocr') {
       if (page.edited && !(await ask({ title: 'Neu erkennen?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
         buttons: [CANCEL, { label: 'Neu erkennen', value: true, danger: true }] }))) return;
-      Object.assign(page, { status: 'queued', edited: false });
+      Object.assign(page, { status: 'queued', edited: false, marks: [] });
       await db.savePage(page);
       ocr.kick();
       renderRead();
@@ -1519,7 +1831,7 @@ async function viewSettings() {
     for (const p of await db.allPages()) {
       if (p.status !== 'done' || p.edited || !p.ocr) continue;
       const r = await remodernize(p.ocr, books.get(p.bookId));
-      Object.assign(p, { text: r.text, uncertain: r.uncertain, headings: r.headings });
+      setConversion(p, r);
       await db.savePage(p);
       n++;
     }
@@ -1628,7 +1940,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     t.className = 'toast show update';
     t.textContent = 'Neue Version verfügbar – tippen zum Laden';
     t.onclick = () => location.reload();
-    document.body.appendChild(t);
+    toastHost().appendChild(t);
   });
 }
 

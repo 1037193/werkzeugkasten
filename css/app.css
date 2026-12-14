@@ -173,8 +173,14 @@ mark.hit { background: var(--hit); }
 .toast.update { border: 0; font: inherit; cursor: pointer; }
 .big.warn { color: #ff9500; }
 /* Dialog */
-.dialog-wrap { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 160; display: grid; place-items: center; padding: 20px; }
-.dialog { background: var(--card); border-radius: 16px; padding: 20px; width: 100%; max-width: 380px; box-shadow: 0 10px 40px rgba(0,0,0,.3); }
+.dialog-wrap {
+  position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-h, 100dvh);
+  background: rgba(0,0,0,.4); z-index: 160; display: grid; place-items: center; padding: 12px 14px;
+}
+.dialog {
+  background: var(--card); border-radius: 16px; padding: 18px; width: 100%; max-width: 440px; box-shadow: 0 10px 40px rgba(0,0,0,.3);
+  max-height: calc(var(--vv-h, 100dvh) - 24px); overflow-y: auto; -webkit-overflow-scrolling: touch;
+}
 .dialog h3 { margin: 0 0 8px; font-size: 19px; }
 .dialog p { margin: 0 0 14px; color: var(--muted); }
 .dialog-input { width: 100%; font: inherit; font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); margin-bottom: 14px; }
@@ -212,7 +218,9 @@ mark.hit { background: var(--hit); }
 .list li.swipe.swiping .swipe-del, .list li.swipe.swiped .swipe-del { visibility: visible; }
 
 /* Bildausschnitt im Korrekturdialog */
-.dialog .word-crop { display: block; width: 100%; height: auto; max-height: 40vh; object-fit: contain; border-radius: 8px; margin: 4px 0 10px; background: #fff; border: 0.5px solid var(--line); }
+.crop-box { margin: 4px 0 12px; cursor: zoom-in; }
+.dialog .word-crop { display: block; width: 100%; height: auto; max-height: 34vh; object-fit: contain; border-radius: 8px; background: #fff; border: 0.5px solid var(--line); }
+.crop-hint { font-size: 12px; color: var(--muted); text-align: center; margin-top: 4px; }
 .progress { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 8px 0 12px; }
 .progress span { display: block; height: 100%; background: var(--accent); }
 .big-check { font-size: 56px; margin: 10px 0 0; color: #34c759; }
@@ -247,4 +255,35 @@ mark.hit { background: var(--hit); }
 .cam-flash.bad { background: rgba(255, 59, 48, .35); opacity: 1; transition: none; }
 
 /* In der Kamera Hinweise oben zeigen, damit der Auslöser frei bleibt */
-body.cam-open .toast { bottom: auto; top: calc(76px + env(safe-area-inset-top)); }
+#toasts { position: fixed; left: 0; right: 0; bottom: calc(84px + env(safe-area-inset-bottom)); z-index: 200; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
+#toasts .toast { position: static; transform: translateY(20px); pointer-events: auto; }
+#toasts .toast.show { transform: none; }
+body.cam-open #toasts { bottom: auto; top: calc(76px + env(safe-area-inset-top)); }
+
+/* Bestätigte und geänderte Wörter */
+mark.ok { background: var(--ok-mark); }
+mark.fixed { background: var(--fix-mark); }
+:root { --ok-mark: #c7efc9; --fix-mark: #cfe2ff; }
+@media (prefers-color-scheme: dark) { :root { --ok-mark: #1e5a2a; --fix-mark: #1d3f73; } }
+.legend mark { padding: 1px 5px; }
+
+/* Umschalter Nur Text / Text + Seitenbild */
+.seg { display: flex; background: var(--line); border-radius: 10px; padding: 2px; margin: 0 0 10px; }
+.seg button { flex: 1; border: 0; background: none; font: inherit; font-size: 14px; font-weight: 600; padding: 7px 4px; border-radius: 8px; color: var(--text); cursor: pointer; }
+.seg button.on { background: var(--card); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+
+/* Seitenbild über dem Text (bleibt beim Scrollen stehen) */
+.pane { position: sticky; top: var(--bar-h, 56px); z-index: 5; margin: 0 -16px 10px; background: var(--bg); padding: 0 16px 6px; }
+.pane-scroll { height: 36dvh; overflow: auto; border-radius: var(--radius); background: #fff; border: 0.5px solid var(--line); -webkit-overflow-scrolling: touch; }
+.page-view.editing .pane-scroll { height: 24dvh; }
+.pane-inner { position: relative; width: 100%; }
+.pane-inner img { display: block; width: 100%; height: auto; }
+.pane-hl { position: absolute; background: rgba(255, 200, 0, .3); border: 2px solid rgba(230, 160, 0, .9); border-radius: 4px; pointer-events: none; transition: top .15s, left .15s, width .15s, height .15s; }
+.pane-tools { position: absolute; right: 24px; bottom: 14px; display: flex; gap: 6px; }
+.pane-btn { width: 40px; height: 40px; border-radius: 50%; border: 0; background: rgba(30,30,30,.75); color: #fff; font-size: 22px; line-height: 1; cursor: pointer; }
+
+/* Bearbeiten: Feld wächst mit, Platz für die Tastatur */
+.bar-btn.text-btn { font-size: 17px; font-weight: 600; padding: 0 8px; }
+.bar-btn[hidden] { display: none; }
+.page-view.editing { padding-bottom: 50vh; }
+.editor { overflow: hidden; resize: none; min-height: 40vh; }

@@ -116,11 +116,15 @@ function markHeadings(paras, heights, map) {
     const text = l.words.map((w) => w[0]).join(' ');
     if (!l.box.length || l.words.length > 6 || !/^\p{Lu}/u.test(text) || /[,;:]$/.test(text) || /\d{2,}/.test(text)) continue;
     const conf = l.words.reduce((s, w) => s + w[1], 0) / l.words.length;
-    if (conf < 60) continue;
+    const best = Math.max(...l.words.map((w) => w[1]));
+    if (best < 60) continue;
     const gapL = l.box[0] - L, gapR = R - l.box[2], w = R - L;
     const centered = gapL > w * 0.12 && gapR > w * 0.12 && Math.abs(gapL - gapR) < w * 0.2;
     const big = l.box[3] - l.box[1] > med * 1.25;
-    if (centered || big) p.heading = true;
+    // kurze, allein stehende Zeile aus 1–3 Wörtern (z. B. Rezepttitel in einer Spalte), nicht die letzte
+    const short = conf >= 60 && l.words.length <= 3 && l.box[2] - l.box[0] < w * 0.45 && p !== paras[paras.length - 1]
+      && l.words.every((x) => /\p{L}{2,}/u.test(x[0]));
+    if (centered || big || short) p.heading = true;
   }
 }
 
@@ -174,8 +178,8 @@ async function finish(job, error) {
     const settings = JSON.parse(localStorage.getItem('settings') || '{}');
     if (settings.spell !== false) await spell.ready().catch((e) => logError('wortliste', e));
     const book = await db.getBook(page.bookId);
-    const { text, uncertain, headings } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
-    Object.assign(page, { ocr, text, uncertain, edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
+    const { text, uncertain, headings, wmap } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
+    Object.assign(page, { ocr, text, uncertain, wmap, marks: [], edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
     if (number != null && !page.label) page.label = String(number);
     // Seitenbild nur behalten, wenn gewünscht (für Bildausschnitt beim Korrigieren und neue Erkennung)
     if (settings.keepImages === false) delete page.image;

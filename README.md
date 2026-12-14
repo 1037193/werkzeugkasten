@@ -22,6 +22,9 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 - Prüfmodus: alle unsicheren Stellen eines Buchs nacheinander durchgehen, mit „Rückgängig“
 - Doppelt gescannte Seiten werden sofort gemeldet; Fortschritt „X von Y Seiten geprüft“
 - Überschriften werden erkannt; Export als Word-Datei (öffnet in Pages, mit Inhaltsverzeichnis)
+- Jedes Wort antippen zum Korrigieren; bestätigte Wörter grün, geänderte blau
+- „Text + Seitenbild“: Seitenbild bleibt über dem Text stehen und folgt der Leseposition (auch beim Bearbeiten)
+- Markierungen bleiben beim freien Bearbeiten erhalten
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau

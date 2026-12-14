@@ -47,6 +47,8 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
       if (words.length) lines.push(words);
     }
     if (!lines.length) continue;
+    // einzelnes, kurzes, unsicheres Wort als eigener Absatz: meist Randgekritzel oder Fleck
+    if (lines.length === 1 && lines[0].length === 1 && lines[0][0].c < 50 && lines[0][0].t.length <= 4 && !/\d/.test(lines[0][0].t)) continue;
 
     // Überschriften bleiben eigene Absätze
     if (para.heading) { const h = lines.flat(); h.heading = true; paras.push(flow ? [h] : lines); paras[paras.length - 1].heading = true; continue; }
@@ -88,9 +90,15 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
     const prevPara = paras[paras.length - 1];
     if (prevPara && !prevPara.heading && out.length) {
       const prevLine = prevPara[prevPara.length - 1];
-      if (endsWithBreak(prevLine[prevLine.length - 1]) && /^\p{Ll}/u.test(out[0].t)) {
-        joinWords(prevLine[prevLine.length - 1], out[0]);
+      const last = prevLine[prevLine.length - 1];
+      if (endsWithBreak(last) && /^\p{Ll}/u.test(out[0].t)) {
+        joinWords(last, out[0]);
         prevLine.push(...out.slice(1));
+        continue;
+      }
+      // Satz läuft weiter (Komma am Ende oder Kleinbuchstabe am Anfang): kein neuer Absatz
+      if (last && (/,$/.test(last.t) || (/^\p{Ll}/u.test(out[0].t) && !/[.!?:;]$/.test(last.t)))) {
+        prevLine.push(...out);
         continue;
       }
     }
@@ -133,6 +141,7 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
   // Text zusammensetzen und Positionen unsicherer Wörter merken
   let text = '';
   const uncertain = [];
+  const wmap = []; // je Wort: Anfang, Ende, Rahmen im Seitenbild (flach)
   paras.forEach((lines, pi) => {
     if (pi) text += '\n\n';
     lines.forEach((words, li) => {
@@ -144,12 +153,13 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
           if (w.bs && w.bs.length) u.push(w.bs);
           uncertain.push(u);
         }
+        for (const bx of w.bs || []) wmap.push(text.length, text.length + w.t.length, ...bx.map(Math.round));
         text += w.t;
       });
     });
   });
   const headings = paras.filter((p) => p.heading).map((lines) => lines.map((ws) => ws.map((w) => w.t).join(' ')).join('\n'));
-  return { text, uncertain, corrections, headings };
+  return { text, uncertain, corrections, headings, wmap };
 }
 
 // ---------- Seitenzahl ----------
