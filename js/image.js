@@ -698,3 +698,50 @@ export async function shrinkImage(blob) {
   releaseCanvas(c);
   return out && out.size < blob.size * 0.8 ? out : null;
 }
+
+// ---------- Freistehende Zeichengruppen am Seitenrand (Seitenzahl) ----------
+// Sucht im Bereich [y0, y1) zusammenhängende Druckflecken, fasst nahe beieinander
+// liegende zu Gruppen zusammen und liefert Gruppen in Ziffern-/Wortgröße.
+export function inkClusters(canvas, y0, y1, medH) {
+  const W = canvas.width;
+  y0 = Math.max(0, Math.round(y0)); y1 = Math.min(canvas.height, Math.round(y1));
+  const H = y1 - y0;
+  if (H < medH * 0.5 || W < 10) return [];
+  const data = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, y0, W, H).data;
+  const ink = new Uint8Array(W * H);
+  for (let i = 0, j = 0; i < ink.length; i++, j += 4) ink[i] = data[j] + data[j + 1] + data[j + 2] < 384 ? 1 : 0;
+  const label = new Int32Array(W * H);
+  const stack = new Int32Array(W * H);
+  const comps = [];
+  for (let s = 0; s < ink.length; s++) {
+    if (!ink[s] || label[s]) continue;
+    const id = comps.length + 1;
+    let sp = 0, x0 = W, x1 = 0, ya = H, yb = 0, area = 0;
+    stack[sp++] = s; label[s] = id;
+    while (sp) {
+      const p = stack[--sp];
+      const x = p % W, y = (p - x) / W;
+      area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < ya) ya = y; if (y > yb) yb = y;
+      if (x > 0 && ink[p - 1] && !label[p - 1]) { label[p - 1] = id; stack[sp++] = p - 1; }
+      if (x < W - 1 && ink[p + 1] && !label[p + 1]) { label[p + 1] = id; stack[sp++] = p + 1; }
+      if (y > 0 && ink[p - W] && !label[p - W]) { label[p - W] = id; stack[sp++] = p - W; }
+      if (y < H - 1 && ink[p + W] && !label[p + W]) { label[p + W] = id; stack[sp++] = p + W; }
+    }
+    comps.push({ x0, x1: x1 + 1, y0: ya, y1: yb + 1, area });
+  }
+  // Staub weglassen, Ränder (Buchkante, Nachbarseite) ausschließen
+  const minSide = Math.max(2, medH * 0.08);
+  const parts = comps.filter((c) => (c.x1 - c.x0 >= minSide || c.y1 - c.y0 >= minSide) && c.area >= minSide * minSide
+    && c.x0 > 2 && c.x1 < W - 2 && c.y1 - c.y0 < medH * 2.2).sort((a, b) => a.x0 - b.x0);
+  // Nachbarn zu Gruppen zusammenfassen (Ziffern einer Zahl, Gedankenstriche daneben)
+  const groups = [];
+  for (const c of parts) {
+    const g = groups.find((g) => c.x0 - g.x1 < medH * 0.6 && Math.min(g.y1, c.y1) - Math.max(g.y0, c.y0) > -medH * 0.2);
+    if (g) { g.x0 = Math.min(g.x0, c.x0); g.x1 = Math.max(g.x1, c.x1); g.y0 = Math.min(g.y0, c.y0); g.y1 = Math.max(g.y1, c.y1); g.n++; }
+    else groups.push({ ...c, n: 1 });
+  }
+  return groups
+    .filter((g) => g.y1 - g.y0 >= medH * 0.58 && g.y1 - g.y0 <= medH * 2 && g.x1 - g.x0 <= medH * 6)
+    .map((g) => ({ left: g.x0, top: g.y0 + y0, width: g.x1 - g.x0, height: g.y1 - g.y0 }));
+}

@@ -13,7 +13,7 @@ import {
   grayToCanvas, canvasToBlob, releaseCanvas, encodeBinaryPng, shrinkImage,
 } from './image.js';
 
-export const APP_VERSION = '1.10.1';
+export const APP_VERSION = '1.11.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -785,10 +785,11 @@ async function viewBook(id) {
 async function findMissingPageNumbers(bookId = null) {
   let found = 0;
   const books = new Map((await db.listBooks()).map((b) => [b.id, b]));
+  const rest = []; // ohne Zahl im erkannten Text: freistehende Zahl am Rand im Seitenbild suchen
   for (const p of await db.allPages()) {
     if ((bookId && p.bookId !== bookId) || p.label || p.status !== 'done' || !p.ocr || p.betterOf) continue;
     const r = extractPageNumber(p.ocr);
-    if (r.number == null) continue;
+    if (r.number == null) { if (p.image) rest.push(p.id); continue; }
     p.label = String(r.number);
     if (!p.edited) {
       p.ocr = r.ocr;
@@ -796,6 +797,18 @@ async function findMissingPageNumbers(bookId = null) {
     }
     await db.savePage(p, { keepTime: true });
     found++;
+  }
+  if (rest.length) {
+    while (ocr.isBusy()) await new Promise((r) => setTimeout(r, 2000)); // laufende Erkennung abwarten
+    const pages = (await Promise.all(rest.map((id) => db.getPage(id)))).filter((p) => p && !p.label && p.image);
+    await ocr.marginNumbers(pages, async (p, n) => {
+      if (n == null) return;
+      const f = await db.getPage(p.id);
+      if (!f || f.label) return;
+      f.label = String(n);
+      await db.savePage(f, { keepTime: true });
+      found++;
+    });
   }
   return found;
 }
@@ -2150,14 +2163,14 @@ route();
 // Seitenbilder als Bytes statt Blob speichern (Safari-Fehler beim erneuten Speichern), danach verkleinern
 db.migrateImages().catch((e) => logError('bild-umstellung', e))
   .finally(() => setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000));
-if (!localStorage.getItem('pnum2')) {
+if (!localStorage.getItem('pnum3')) {
   setTimeout(async () => {
     try {
       const n = await findMissingPageNumbers();
-      localStorage.setItem('pnum2', '1');
-      if (n) { toast(`${n} ${n === 1 ? 'Seitenzahl' : 'Seitenzahlen'} in Kopf- oder Fußzeilen nachträglich gefunden`, 4000); route(); }
+      localStorage.setItem('pnum3', '1');
+      if (n) { toast(`${n} ${n === 1 ? 'Seitenzahl' : 'Seitenzahlen'} nachträglich gefunden`, 4000); route(); }
     } catch (e) { logError('seitenzahl', e); }
-  }, 1500);
+  }, 6000);
 }
 setTimeout(async () => {
   for (const p of await db.allPages()) if (p.betterOf && (p.status === 'done' || p.status === 'error')) await resolveCandidate(p).catch((e) => logError('zweitfoto', e));

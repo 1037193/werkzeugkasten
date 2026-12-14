@@ -4,7 +4,7 @@
 
 export const UNCERTAIN_BELOW = 75;
 
-const HYPHENS = /[-=⸗¬“”"*]$/;
+const HYPHENS = /[-=⸗¬“”"*»]$/;
 
 export function fixWord(w) {
   return w
@@ -168,7 +168,21 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
 // Erkennungsergebnis ohne diese Zeile(n).
 const DIGITLIKE = { ')': '1', 'j': '1', 'J': '1', 'l': '1', 'I': '1', 'i': '1', '|': '1', 'O': '0', 'o': '0', 'S': '5', 'B': '8' };
 
+// Bogensignatur („1*“, „2*“ unten links auf dem ersten Blatt eines Druckbogens): keine Seitenzahl
+const isSignature = (token) => /^\d{1,2}\s*[*%✱"”'’]+$/.test(token.trim());
+
+// Streng: nur eine Zahl, höchstens von Strichen/Punkten/Klammern umgeben (Ergebnis der Randsuche)
+export function strictNumber(text) {
+  const m = /^[\s\-–—.(\[]*([0-9IlOoSZB]{1,4})[\s\-–—.)\]]*$/.exec(text || '');
+  if (!m || !/\d/.test(m[1])) return null;
+  const mapped = [...m[1]].map((c) => (/\d/.test(c) ? c : DIGITLIKE[c] || 'x')).join('');
+  if (!/^\d+$/.test(mapped)) return null;
+  const n = Number(mapped);
+  return n > 0 && n < 3000 ? n : null;
+}
+
 function asNumber(token) {
+  if (isSignature(token)) return null;
   const t = token.replace(/^[-–—.,:;*'"„“”(\[]+|[-–—.,:;*'"„“”\]]+$/g, '');
   if (!t || t.length > 4 || !/\d/.test(t)) return null;
   const mapped = [...t].map((c) => (/\d/.test(c) ? c : DIGITLIKE[c] || 'x')).join('');
@@ -207,8 +221,13 @@ export function extractPageNumber(ocr) {
   }
   const sameRow = (a, b) => a.box && b.box && Math.min(a.box[3], b.box[3]) - Math.max(a.box[1], b.box[1]) > 0.5 * Math.min(a.box[3] - a.box[1], b.box[3] - b.box[1]);
 
+  const junk = [];
   for (const c of cands) {
     const words = clean(c.line);
+    // Bogensignatur: aus dem Text entfernen, aber nicht als Seitenzahl nehmen
+    if (words.length === 1 && isSignature(words[0][0])) { junk.push(c); continue; }
+    // Kleine, unsicher gelesene einzelne Zahl (meist die Bogensignatur in kleinerer Schrift)
+    if (words.length === 1 && medH && c.box && c.box[3] - c.box[1] < medH * 0.58 && words[0][1] < 60 && asNumber(words[0][0]) != null) { junk.push(c); continue; }
     // 1) Zeile besteht nur aus der Zahl („95“, „– 95 –“)
     if (words.length === 1) {
       const n = asNumber(words[0][0]);
@@ -216,7 +235,7 @@ export function extractPageNumber(ocr) {
       // Kolumnentitel in derselben Zeile, aber als eigene Zeile erkannt (z. B. „96      Gemüse.“)
       const mates = cands.filter((o) => o !== c && sameRow(o, c) && clean(o.line).length <= 5);
       const header = mates.map((o) => o.line.words.map((w) => w[0]).join(' ')).join(' ');
-      return done(n, [c, ...mates], header);
+      return done(n, [c, ...mates, ...junk], header);
     }
     // 2) Kopf- oder Fußzeile mit Text und Zahl am Rand („96      Gemüse.“ / „Gemüse.      97“)
     if (words.length >= 2 && words.length <= 7 && medH) {
@@ -226,9 +245,10 @@ export function extractPageNumber(ocr) {
         const gap = num === words[0] ? next[2] - num[4] : num[2] - next[4];
         if (gap < medH * 1.5) continue; // normaler Wortabstand: Text, keine Seitenzahl
         const rest = words.filter((w) => w !== num).map((w) => w[0]).join(' ');
-        return done(n, [c], rest);
+        return done(n, [c, ...junk], rest);
       }
     }
   }
+  if (junk.length) return done(null, junk);
   return { number: null, header: '', ocr };
 }

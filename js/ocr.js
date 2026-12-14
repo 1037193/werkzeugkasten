@@ -1,7 +1,8 @@
 // Warteschlange für die Texterkennung. Läuft im Hintergrund, eine Seite nach der anderen.
 // Jede Seite wird in Abschnitte (Streifen oder Spalten) zerlegt, die parallel erkannt werden.
 import * as db from './db.js';
-import { modernize, extractPageNumber } from './modernize.js';
+import { modernize, extractPageNumber, strictNumber } from './modernize.js';
+import { inkClusters } from './image.js';
 import { logError } from './log.js';
 import * as spell from './spell.js';
 import * as learn from './learn.js';
@@ -165,8 +166,76 @@ async function feed() {
   return feeding;
 }
 
-async function finish(job, error) {
+// Seitenzahl, die bei der normalen Erkennung übersehen wurde (z. B. eine einzelne
+// kleine Ziffer oben rechts): freistehende Zeichengruppen über der ersten und unter
+// der letzten Textzeile einzeln als Zeile erkennen. Gibt die Zahl oder null zurück.
+export async function marginPageNumber(w, canvas, ocr) {
+  const boxes = [];
+  for (const p of ocr.paras || []) for (const l of p.lines || []) if (l.box && l.box.length === 4) boxes.push(l.box);
+  if (boxes.length < 3 || !canvas) return null;
+  const hs = boxes.map((b) => b[3] - b[1]).sort((a, b) => a - b);
+  const medH = hs[hs.length >> 1];
+  const top = Math.min(...boxes.map((b) => b[1])), bot = Math.max(...boxes.map((b) => b[3]));
+  const cands = [
+    ...inkClusters(canvas, canvas.height * 0.01, top - medH * 0.25, medH).sort((a, b) => a.top - b.top).slice(0, 3),
+    ...inkClusters(canvas, bot + medH * 0.25, canvas.height * 0.99, medH).sort((a, b) => b.top - a.top).slice(0, 3),
+  ];
+  if (!cands.length) return null;
+  const k = Math.min(3, Math.max(1, 40 / medH));
+  let best = null;
+  await w.setParameters({ tessedit_pageseg_mode: '7' }); // eine einzelne Zeile
+  try {
+    for (const c of cands) {
+      const pad = Math.round(medH * k);
+      const img = document.createElement('canvas');
+      img.width = Math.round(c.width * k) + 2 * pad; img.height = Math.round(c.height * k) + 2 * pad;
+      const ctx = img.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, img.width, img.height);
+      ctx.drawImage(canvas, c.left, c.top, c.width, c.height, pad, pad, Math.round(c.width * k), Math.round(c.height * k));
+      const { data } = await w.recognize(img, {}, { text: true });
+      img.width = 0; img.height = 0;
+      const n = strictNumber((data.text || '').trim());
+      if (n != null && data.confidence >= 40 && (!best || data.confidence > best.conf)) best = { n, conf: data.confidence };
+    }
+  } finally {
+    await w.setParameters({ tessedit_pageseg_mode: '3' });
+  }
+  return best ? best.n : null;
+}
+
+// Randsuche für bereits erkannte Seiten (mit eigenem, kurzlebigem Erkennungsprozess,
+// damit die laufende Erkennung nicht gestört wird). onEach(page, zahl|null)
+export async function marginNumbers(pages, onEach) {
+  if (!pages.length) return;
+  const w = await createWorker();
+  try {
+    for (const p of pages) {
+      let n = null;
+      try {
+        const bmp = await createImageBitmap(p.image);
+        const canvas = document.createElement('canvas');
+        canvas.width = bmp.width; canvas.height = bmp.height;
+        canvas.getContext('2d').drawImage(bmp, 0, 0);
+        if (bmp.close) bmp.close();
+        n = await marginPageNumber(w, canvas, p.ocr);
+        canvas.width = 0; canvas.height = 0;
+      } catch (e) { logError('seitenzahl-rand', e); }
+      await onEach(p, n);
+    }
+  } finally {
+    await w.terminate();
+  }
+}
+
+async function finish(job, error, w = null) {
   const page = job.page;
+  let marginNum = null;
+  if (!error && w && !page.label) {
+    try {
+      const { number, ocr } = extractPageNumber({ paras: job.results.flat() });
+      if (number == null) marginNum = await marginPageNumber(w, job.canvas, ocr);
+    } catch (e) { logError('seitenzahl-rand', e); }
+  }
   if (job.canvas) { job.canvas.width = 0; job.canvas.height = 0; }
   jobs.delete(page.id);
   if (error) {
@@ -181,7 +250,8 @@ async function finish(job, error) {
     const book = await db.getBook(page.bookId);
     const { text, uncertain, headings, wmap } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
     Object.assign(page, { ocr, text, uncertain, wmap, marks: [], edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
-    if (number != null && !page.label) page.label = String(number);
+    const pnum = number != null ? number : marginNum;
+    if (pnum != null && !page.label) page.label = String(pnum);
     // Seitenbild nur behalten, wenn gewünscht (für Bildausschnitt beim Korrigieren und neue Erkennung)
     if (settings.keepImages === false) delete page.image;
     page.headings = headings;
@@ -231,7 +301,7 @@ async function workerLoop(w) {
       job.results[task.idx] = paras;
       job.remaining--;
       emit({ type: 'progress', pageId: task.pageId, progress: 1 - job.remaining / job.total });
-      if (job.remaining === 0) await finish(job);
+      if (job.remaining === 0) await finish(job, null, w);
     } catch (e) {
       job.failed = true;
       await finish(job, e);
