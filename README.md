@@ -30,6 +30,8 @@ und läuft danach offline. Alle Daten bleiben auf dem Gerät.
 - Erinnerung an die Datensicherung mit „Jetzt sichern“ direkt auf der Startseite
 - Noch ein Foto einer Seite: die App vergleicht und behält das bessere Ergebnis (auch bei doppelt gescannten Seiten)
 - Seitenzahl oben und unten: allein stehend oder in der Kopf-/Fußzeile neben dem Kolumnentitel (der aus dem Text entfernt wird)
+- Seitenzahl als einzelne Ziffer am Rand (Randsuche im Seitenbild, auch nachträglich); Bogensignatur („1*“) wird ignoriert
+- Wörterbuch: fehlende ck/ch-Ligaturen, kurze Wortteile (Tee-, Ei-), Großbuchstaben mitten im Wort
 - Bearbeiten, Suche über alle Bücher, Export an Notizen/Pages/Dateien, Datensicherung
 
 ## Aufbau
