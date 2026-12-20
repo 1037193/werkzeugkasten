@@ -14,7 +14,7 @@ import {
   canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.12.0';
+export const APP_VERSION = '1.12.1';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2344,44 +2344,63 @@ ocr.resume().catch((e) => logError('ocr-start', e));
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   const hadController = !!navigator.serviceWorker.controller;
   let accepted = false;
-  function showUpdate(registration) {
-    if (!registration.waiting || document.querySelector('.update')) return;
-    const t = document.createElement('button');
-    t.className = 'toast show update';
-    t.textContent = 'Neue Version verfügbar – tippen zum Laden';
-    t.onclick = () => {
-      if (captureWork || document.querySelector('.cam, .crop, .editing, .dialog-wrap, .sheet-wrap, .busy')) {
+  const isEditing = () => captureWork || document.querySelector('.cam, .crop, .editing, .dialog-wrap, .sheet-wrap, .busy');
+
+  function updateNotice(onActivate) {
+    let button = document.querySelector('.update');
+    if (!button) {
+      button = document.createElement('button');
+      button.className = 'toast show update';
+      button.textContent = 'Neue Version verfügbar – tippen zum Laden';
+      toastHost().appendChild(button);
+    }
+    button.disabled = false;
+    button.onclick = () => {
+      if (isEditing()) {
         toast('Aktualisieren ist nach Abschluss der Bearbeitung möglich.');
         return;
       }
+      onActivate(button);
+    };
+  }
+
+  function showWaiting(registration) {
+    if (!registration.waiting || !navigator.serviceWorker.controller) return;
+    updateNotice((button) => {
       if (!registration.waiting) return;
       accepted = true;
-      t.disabled = true;
+      button.disabled = true;
       registration.waiting.postMessage({ type: 'activate-update' });
-    };
-    toastHost().appendChild(t);
+    });
   }
-  navigator.serviceWorker.register('sw.js').then((r) => {
-    showUpdate(r);
-    r.addEventListener('updatefound', () => {
-      const installing = r.installing;
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (accepted && !isEditing()) location.reload();
+    else if (hadController) updateNotice(() => location.reload());
+  });
+
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((registration) => {
+    showWaiting(registration);
+    registration.addEventListener('updatefound', () => {
+      const installing = registration.installing;
       installing?.addEventListener('statechange', () => {
-        if (installing.state === 'installed' && navigator.serviceWorker.controller) showUpdate(r);
+        if (installing.state === 'installed') showWaiting(registration);
       });
     });
-  }).catch((e) => logError('sw', e));
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (accepted) location.reload();
-    else if (hadController) {
-      const t = document.createElement('button');
-      t.className = 'toast show update';
-      t.textContent = 'Neue Version verfügbar – tippen zum Laden';
-      t.onclick = () => {
-        if (!captureWork && !document.querySelector('.cam, .crop, .editing, .dialog-wrap, .sheet-wrap, .busy')) location.reload();
-      };
-      if (!document.querySelector('.update')) toastHost().appendChild(t);
+
+    let lastCheck = 0;
+    async function checkForUpdate() {
+      if (document.visibilityState !== 'visible' || !navigator.onLine || Date.now() - lastCheck < 60000) return;
+      lastCheck = Date.now();
+      try {
+        await registration.update();
+        showWaiting(registration);
+      } catch (e) { logError('sw-update', e); }
     }
-  });
+    document.addEventListener('visibilitychange', checkForUpdate);
+    window.addEventListener('online', checkForUpdate);
+    checkForUpdate();
+  }).catch((e) => logError('sw', e));
 }
 
 // Für automatische Tests

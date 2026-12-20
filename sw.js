@@ -1,6 +1,6 @@
 // Service Worker: macht die App offline nutzbar.
 // Bei jeder Änderung an der App VERSION erhöhen, damit das iPhone die neue Version lädt.
-const VERSION = 'v1.12.0';
+const VERSION = 'v1.12.1';
 const CACHE = `werkzeugkasten-${VERSION}`;
 const FILES = [
   './',
@@ -33,10 +33,30 @@ const FILES = [
   'data/woerter-de.txt',
 ];
 
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((url) => new Request(url, { cache: 'reload' })))).then(() => {
-    if (!self.registration.active) return self.skipWaiting();
+async function installRelease() {
+  const cache = await caches.open(CACHE);
+  await cache.addAll(FILES.map((path) => new Request(new URL(path, self.registration.scope), {
+    cache: 'reload',
+  })));
+  const app = await cache.match(new URL('js/app.js', self.registration.scope));
+  const code = await app?.text();
+  if (!code?.includes(`export const APP_VERSION = '${VERSION.slice(1)}';`)) {
+    await caches.delete(CACHE);
+    throw new Error('Das neue App-Paket ist noch nicht vollständig veröffentlicht.');
+  }
+
+  // Bis 1.11 zeigte die Oberfläche Updates erst nach controllerchange an.
+  // Diese Versionen können einen wartenden Worker noch nicht aktivieren.
+  const legacyCaches = (await caches.keys()).filter((key) => /^werkzeugkasten-v1\.(?:[0-9]|1[01])\.\d+$/.test(key));
+  const legacyApp = await Promise.all(legacyCaches.map(async (key) => {
+    const old = await caches.open(key);
+    return Boolean(await old.match(new URL('index.html', self.registration.scope)));
   }));
+  if (!self.registration.active || legacyApp.some(Boolean)) await self.skipWaiting();
+}
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(installRelease());
 });
 
 self.addEventListener('message', (e) => {
