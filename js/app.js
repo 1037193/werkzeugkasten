@@ -1,25 +1,26 @@
 import * as db from './db.js';
 import * as ocr from './ocr.js';
-import * as dewarp from './dewarp.js';
 import * as spell from './spell.js';
 import * as learn from './learn.js';
 import { bookDocx } from './docx.js';
+import { bookHtml, makeBackup, readBackup } from './backup.js';
+import { contourMotion } from './scan.js';
+import { canScanOffThread, processPhoto, within } from './scan-client.js';
 import { modernize, extractPageNumber } from './modernize.js';
 import { installGlobalHandlers, logError, readLog, clearLog } from './log.js';
 import { runSelfTest, isStandalone } from './selftest.js';
 import {
-  loadImage, rotateCanvas, detectCorners, detectSpread, warpPage, preparePage,
-  sharpness, SHARPNESS_MIN,
-  grayToCanvas, canvasToBlob, releaseCanvas, encodeBinaryPng, shrinkImage,
+  loadImage, rotateCanvas, detectCorners, detectSpread,
+  canvasToBlob, releaseCanvas,
 } from './image.js';
 
-export const APP_VERSION = '1.11.0';
+export const APP_VERSION = '1.12.0';
 
 const $app = document.getElementById('app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Einstellungen ----------
-const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, spell: true, keepImages: true, liveCamera: true, textSize: 18 },
+const settings = Object.assign({ flow: true, markUncertain: true, pageMarkers: false, spell: true, keepImages: true, keepOriginal: false, ocrQuality: 'balanced', liveCamera: true, textSize: 18 },
   JSON.parse(localStorage.getItem('settings') || '{}'));
 function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); applyTextSize(); }
 function applyTextSize() { document.documentElement.style.setProperty('--text-size', `${settings.textSize}px`); }
@@ -58,25 +59,6 @@ async function remodernize(ocrResult, book) {
 
 const mb = (bytes) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
 
-// Ältere Seitenbilder einmalig platzsparend neu speichern (im Hintergrund, wenn nichts erkannt wird)
-async function shrinkStoredImages() {
-  if (typeof CompressionStream === 'undefined') return;
-  let saved = 0;
-  for (const p of await db.allPages()) {
-    if (!p.image || p.imgPacked || p.status !== 'done') continue;
-    while (ocr.isBusy && ocr.isBusy()) await new Promise((r) => setTimeout(r, 3000));
-    try {
-      const small = await shrinkImage(p.image);
-      const f = await db.getPage(p.id);
-      if (!f || !f.image) continue;
-      if (small) { saved += f.image.size - small.size; f.image = small; }
-      f.imgPacked = true;
-      await db.savePage(f, { keepTime: true });
-    } catch (e) { logError('bild', e); return; }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  if (saved > 1048576) toast(`Seitenbilder verkleinert – ${mb(saved)} Speicher frei`, 3500);
-}
 
 // ---------- Textpositionen (unsichere Wörter, Markierungen, Wortrahmen) ----------
 // text[a,b) wurde durch n Zeichen ersetzt: alle Positionsangaben der Seite nachziehen
@@ -146,7 +128,7 @@ function reanchor(marks, oldText, newText) {
 function setConversion(page, r, { keepMarks = true } = {}) {
   const marks = keepMarks ? reanchor(page.marks, page.text || '', r.text) : [];
   const free = (u) => !marks.some((m) => m[0] < u[1] && u[0] < m[1]);
-  Object.assign(page, { text: r.text, uncertain: r.uncertain.filter(free), headings: r.headings, wmap: r.wmap, marks });
+  Object.assign(page, { text: r.text, uncertain: r.uncertain.filter(free), headings: r.headings, wmap: r.wmap, warnings: r.warnings, marks });
 }
 
 // Gelerntes auf andere, unbearbeitete Seiten des Buchs anwenden
@@ -158,8 +140,7 @@ async function reapplyBook(book, exceptId, onlyWith = null) {
     const r = await remodernize(p.ocr, book);
     if (r.text === p.text && JSON.stringify(r.uncertain) === JSON.stringify(p.uncertain)) continue;
     setConversion(p, r);
-    await db.savePage(p);
-    n++;
+    if (await db.savePage(p, { ifRevision: p.revision || 0 })) n++;
   }
   return n;
 }
@@ -305,13 +286,13 @@ function sheet(title, items) {
 
 // Eigener Dialog mit klar beschrifteten Knöpfen (statt „OK/Abbrechen“ der Systemdialoge)
 // Ergebnis: Wert des gewählten Knopfs (bei Eingabefeld: { value, text }) oder null.
-function ask({ title, message = '', input = null, media = null, focus = true, buttons = [{ label: 'OK', value: true, primary: true }] }) {
+function ask({ title, message = '', input = null, media = null, focus = true, compact = false, buttons = [{ label: 'OK', value: true, primary: true }] }) {
   return new Promise((resolve) => {
     const el = document.createElement('div');
     el.className = 'dialog-wrap';
-    el.innerHTML = `<form class="dialog" novalidate>
+    el.innerHTML = `<form class="dialog ${compact ? 'dialog-compact' : ''}" novalidate><div class="dialog-context">
       ${title ? `<h3>${esc(title)}</h3>` : ''}
-      ${message ? `<p>${esc(message)}</p>` : ''}
+      ${message ? `<p>${esc(message)}</p>` : ''}</div>
       ${input ? `<input class="dialog-input" value="${esc(input.value || '')}" placeholder="${esc(input.placeholder || '')}"
         ${input.numeric ? 'inputmode="numeric" pattern="[0-9]*"' : ''} enterkeyhint="done" autocomplete="off">` : ''}
       <div class="dialog-buttons ${buttons.length > 2 ? 'stacked' : ''}">
@@ -333,7 +314,7 @@ function ask({ title, message = '', input = null, media = null, focus = true, bu
     };
     paint();
     if (field) field.addEventListener('input', paint);
-    if (media) form.insertBefore(media, form.querySelector('h3') ? form.querySelector('h3').nextSibling : form.firstChild);
+    if (media) form.querySelector('.dialog-context').prepend(media);
     const done = (b) => {
       el.remove();
       if (!b || b.value == null) return resolve(null);
@@ -629,6 +610,7 @@ async function viewBook(id) {
       <div data-role="gaps"></div>
       <a class="btn block review-btn" data-role="review" hidden>🔍 Unsichere Stellen prüfen</a>
       <p class="queue-status" data-role="queue"></p>
+      <button class="btn block" data-action="recover-captures" hidden>Offene Aufnahmen</button>
       <ul class="list pages" data-role="pages"></ul>`,
   });
 
@@ -638,7 +620,7 @@ async function viewBook(id) {
   let pages = [];
 
   async function render() {
-    pages = sortPages(await db.listPages(id));
+    pages = sortPages(await db.listPages(id, { metadataOnly: true }));
     const waiting = pages.filter((p) => p.status === 'queued' || p.status === 'processing').length;
     main.querySelector('[data-role="queue"]').innerHTML = waiting
       ? `<span class="spinner small"></span> ${waiting} ${waiting === 1 ? 'Seite wird' : 'Seiten werden'} erkannt – du kannst währenddessen weiterscannen.` : '';
@@ -680,10 +662,15 @@ async function viewBook(id) {
       localStorage.setItem('swipeHint', '1');
     }
   }
-  await render();
+  const recovery = main.querySelector('[data-action="recover-captures"]');
+  const refreshRecovery = async () => { recovery.hidden = !(await db.listCaptures(id)).length; };
+  recovery.onclick = () => recoverCaptures(id);
+  window.addEventListener('capture-state', refreshRecovery);
+  onCleanup(() => window.removeEventListener('capture-state', refreshRecovery));
+  await Promise.all([render(), refreshRecovery()]);
   $filter.oninput = render;
   swipeToDelete($pages, async (pageId) => {
-    const p = pages.find((x) => x.id === pageId);
+    const p = await db.getPage(pageId);
     if (!p) return;
     await db.deletePage(pageId);
     await render();
@@ -700,7 +687,7 @@ async function viewBook(id) {
   }));
 
   main.querySelector('[data-action="camera"]').onclick = async () => {
-    if (settings.liveCamera && liveCameraAvailable()) { location.hash = `#/camera/${id}`; return; }
+    if (settings.liveCamera && liveCameraAvailable() && canScanOffThread()) { location.hash = `#/camera/${id}`; return; }
     const files = await pickFiles({ camera: true });
     if (files.length) startCrop(id, files, true);
   };
@@ -718,6 +705,9 @@ async function viewBook(id) {
       { label: 'Ganzes Buch teilen (Notizen, Pages …)', value: 'share' },
       { label: 'Als Word-Datei für Pages (mit Überschriften)', value: 'docx' },
       { label: 'Als Textdatei teilen / sichern', value: 'file' },
+      { label: 'Als HTML-Datei teilen', value: 'html' },
+      { label: 'Drucken / als PDF sichern', value: 'print' },
+      { label: 'OCR-Buchprofil', value: 'profile' },
       { label: 'Text kopieren', value: 'copy' },
       { label: settings.pageMarkers ? 'Seitenangaben im Export: an' : 'Seitenangaben im Export: aus', value: 'markers' },
       { label: `Gelernte Korrekturen (${learn.count(book)})`, value: 'learned' },
@@ -751,7 +741,7 @@ async function viewBook(id) {
       if (!(await ask({ title: which === 'checked' ? 'Bilder geprüfter Seiten löschen?' : 'Alle Seitenbilder löschen?',
         message: `${list.length} ${list.length === 1 ? 'Bild' : 'Bilder'}, ${mb(list.reduce((s, p) => s + (p.image.size || 0), 0))}. Der Text bleibt erhalten. Ohne Bild gibt es keinen Bildausschnitt und kein Seitenbild mehr, und die Seite kann nicht neu erkannt werden.`,
         buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] }))) return;
-      for (const p of list) { const f = await db.getPage(p.id); if (f && f.image) { delete f.image; await db.savePage(f); } }
+      for (const p of list) { const f = await db.getPage(p.id); if (f && f.image) { delete f.image; delete f.original; await db.savePage(f, { ifRevision: f.revision || 0 }); } }
       toast(`${list.length} ${list.length === 1 ? 'Seitenbild' : 'Seitenbilder'} gelöscht`);
       return;
     }
@@ -765,6 +755,33 @@ async function viewBook(id) {
         buttons: [CANCEL, { label: 'Löschen', value: true, danger: true }] })) {
         await db.deleteBook(id);
         location.hash = '#/scanner';
+      }
+      return;
+    }
+    if (choice === 'profile') {
+      const profile = await sheet('OCR-Buchprofil', [
+        { label: 'Automatisch (Fließtext und Spalten)', value: 'auto' },
+        { label: 'Fließtext (keine automatische Spaltentrennung)', value: 'prose' },
+        { label: 'Kochbuch und Glossar', value: 'cookbook' },
+      ]);
+      if (profile) { book.ocrProfile = profile; await db.saveBook(book); }
+      return;
+    }
+    if (choice === 'html' || choice === 'print') {
+      const pages = allP.filter((p) => p.status === 'done').map((p) => ({
+        name: settings.pageMarkers ? pageName(p) : '', text: p.text, headings: p.headings,
+      }));
+      if (choice === 'html') share({ title: book.title, blob: new Blob([bookHtml(book.title, pages)], { type: 'text/html' }), ext: 'html' });
+      else {
+        document.querySelectorAll('.print-book').forEach((el) => el.remove());
+        const panel = document.createElement('article');
+        panel.className = 'print-book';
+        const clean = new DOMParser().parseFromString(bookHtml(book.title, pages), 'text/html');
+        panel.append(...clean.body.children);
+        document.body.appendChild(panel);
+        const remove = () => panel.remove();
+        window.addEventListener('afterprint', remove, { once: true });
+        window.print();
       }
       return;
     }
@@ -827,34 +844,83 @@ function viewLog() {
 }
 
 // ---------- Datensicherung ----------
-// Sicherung als Datei (Text, Erkennungsdaten, Gelerntes – ohne Seitenbilder) über das Teilen-Menü speichern
 async function runBackup() {
-  const data = await db.exportAll();
-  const name = `Werkzeugkasten-Sicherung-${new Date().toISOString().slice(0, 10)}.json`;
-  const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
-  if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file], title: name });
-      localStorage.setItem('lastBackup', String(Date.now()));
-      toast('Sicherung erstellt');
-    } catch (e) {
-      if (e && e.name === 'NotAllowedError') {
-        // Safari: zu lange seit dem Tippen – mit einem zweiten Tippen erneut versuchen
-        if (await sheet('Sicherung ist bereit', [{ label: 'Sicherung teilen / speichern', value: 'go' }])) {
-          try { await navigator.share({ files: [file], title: name }); localStorage.setItem('lastBackup', String(Date.now())); toast('Sicherung erstellt'); } catch (e2) { if (e2.name !== 'AbortError') logError('backup', e2); }
-        }
-      } else if (e && e.name !== 'AbortError') { logError('backup', e); ask({ title: 'Sicherung fehlgeschlagen', message: String(e.message || e) }); }
+  const mode = await sheet('Datensicherung erstellen', [
+    { label: 'Komplettsicherung als ZIP (mit gespeicherten Bildern)', value: 'full' },
+    { label: 'Schnellsicherung als ZIP (Texte und Korrekturen)', value: 'quick' },
+    { label: 'Altes JSON-Format (ohne Bilder)', value: 'json' },
+  ]);
+  if (!mode) return;
+  const stop = busy('Sicherung wird erstellt …');
+  try {
+    const blob = mode === 'json' ? new Blob([JSON.stringify(await db.exportAll())], { type: 'application/json' })
+      : await makeBackup(await db.snapshot({ includeImages: mode === 'full' }),
+        { settings: { ...settings, ocrWorkers: ocr.WORKERS }, evidence: mode === 'full' });
+    stop();
+    if (!await ask({ title: 'Sicherung bereit', message: `${mb(blob.size)} · Im Teilen-Menü „In Dateien sichern“ auswählen.`,
+      buttons: [CANCEL, { label: 'Datei teilen / speichern', value: true, primary: true }] })) return;
+    const file = new File([blob], `Werkzeugkasten-Sicherung-${new Date().toISOString().slice(0, 10)}.${mode === 'json' ? 'json' : 'zip'}`, { type: blob.type });
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: file.name });
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     }
-  } else {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(file); a.download = name; a.click();
     localStorage.setItem('lastBackup', String(Date.now()));
-  }
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      logError('backup', e);
+      stop();
+      await ask({ title: 'Sicherung fehlgeschlagen', message: String(e.message || e) });
+    }
+  } finally { stop(); }
+}
+
+async function restoreBackup(file) {
+  const stop = busy('Sicherung wird geprüft …');
+  try {
+    const data = await readBackup(file);
+    stop();
+    const all = await sheet('Wiederherstellung', [
+      { label: `Alle Bücher (${data.books.length})`, value: 'all' },
+      { label: 'Einzelnes Buch auswählen', value: 'one' },
+    ]);
+    if (!all) return;
+    const id = all === 'one' ? await sheet('Buch auswählen', data.books.map((b) => ({ label: b.title, value: b.id }))) : null;
+    if (all === 'one' && !id) return;
+    const selected = id ? data.pages.filter((p) => p.bookId === id) : data.pages;
+    const count = selected.filter((p) => p.image).length;
+    const pending = (data.captures || []).filter((c) => !id || c.bookId === id).length;
+    if (!await ask({ title: 'Sicherung übernehmen?', message: `${selected.length} Seiten · ${count} Seitenbilder · ${pending} offene Aufnahmen. Neuere lokale Seiten und vorhandene Bilder haben Vorrang.`,
+      buttons: [CANCEL, { label: 'Zusammenführen', value: true, primary: true }] })) return;
+    const saving = busy('Sicherung wird übernommen …');
+    let stats;
+    try { stats = await db.importAll(data, { bookIds: id ? [id] : null }); } finally { saving(); }
+    if (!id && data.settings && await ask({ title: 'Auch die App-Einstellungen übernehmen?',
+      buttons: [CANCEL, { label: 'Übernehmen', value: true, primary: true }] })) {
+      for (const key of Object.keys(settings)) {
+        const value = data.settings[key];
+        if (typeof value !== typeof settings[key]) continue;
+        if (typeof value === 'boolean' || (key === 'textSize' && [15, 18, 21, 25].includes(value)) ||
+            (key === 'ocrQuality' && ['fast', 'balanced', 'quality'].includes(value))) settings[key] = value;
+      }
+      if ([1, 2].includes(data.settings.ocrWorkers)) ocr.setWorkers(data.settings.ocrWorkers);
+      saveSettings();
+    }
+    toast(`${stats.imported} Seiten übernommen · ${stats.kept} vorhandene behalten`);
+    ocr.kick().catch((e) => logError('ocr', e));
+    route();
+  } catch (e) {
+    stop();
+    logError('restore', e);
+    await ask({ title: 'Wiederherstellen fehlgeschlagen', message: String(e.message || e) });
+  } finally { stop(); }
 }
 
 // Erinnerung, wenn ungesicherte Seiten zusammenkommen
 async function backupReminder() {
-  const pages = (await db.allPages()).filter((p) => p.status === 'done' && !p.betterOf);
+  const pages = (await db.allPages({ metadataOnly: true })).filter((p) => p.status === 'done' && !p.betterOf);
   if (!pages.length) return '';
   const last = Number(localStorage.getItem('lastBackup') || 0);
   if (Number(localStorage.getItem('backupSnooze') || 0) > Date.now()) return '';
@@ -941,32 +1007,41 @@ async function anotherPhoto(page) {
   if (files.length) startCrop(page.bookId, files.slice(0, 1), false, { betterOf: page.id, returnTo: `#/page/${page.id}` });
 }
 
-// ---------- Seite speichern (aus Zuschneiden und Serienmodus) ----------
-async function storeScan(bookId, warped, { betterOf = null } = {}) {
-  const { bin, regions } = preparePage(warped, ocr.WORKERS, { dewarp });
-  let blob = await encodeBinaryPng(bin).catch((e) => { logError('bild', e); return null; });
-  if (!blob) {
-    const c = grayToCanvas(bin);
-    blob = await canvasToBlob(c, 'image/png');
-    releaseCanvas(c);
+// ---------- Aufnahme lokal sichern und verarbeiten ----------
+let captureWork = 0;
+const scanOptions = (book, extra = {}) => ({
+  quality: settings.ocrQuality, keepOriginal: settings.keepOriginal,
+  profile: book.ocrProfile || 'auto', ...extra,
+});
+
+async function saveScans(bookId, pages, captureId) {
+  let saved;
+  try {
+    saved = await db.commitScans(bookId, pages, captureId);
+  } catch (e) {
+    // Einmal bei vorübergehendem Transaktionsfehler wiederholen. Quotenfehler an die Oberfläche geben.
+    if (!['AbortError', 'UnknownError'].includes(e.name)) throw e;
+    logError('scan-retry', e);
+    saved = await db.commitScans(bookId, pages, captureId);
   }
-  const order = await db.nextOrder(bookId);
-  await db.savePage({
-    id: db.uid(), bookId, order, label: '', status: 'queued',
-    image: blob, imgPacked: blob.type === 'image/png' && blob.size > 0, regions, text: '', createdAt: Date.now(),
-    ...(betterOf ? { betterOf } : {}),
-  });
-  await db.touchBook(bookId);
+  ocr.kick().catch((e) => logError('ocr', e));
+  return saved;
 }
 
-// Seitenerkennung plausibel? (sonst Ecken von Hand prüfen lassen)
-const FALLBACK_Q = JSON.stringify([[0.06, 0.06], [0.94, 0.06], [0.94, 0.94], [0.06, 0.94]]);
-function quadOk(q) {
-  if (JSON.stringify(q) === FALLBACK_Q) return false;
-  let a = 0;
-  for (let i = 0; i < 4; i++) { const [x1, y1] = q[i], [x2, y2] = q[(i + 1) % 4]; a += x1 * y2 - x2 * y1; }
-  a = Math.abs(a) / 2;
-  return a > 0.12 && a < 0.97;
+async function recoverCaptures(bookId) {
+  const captures = await db.listCaptures(bookId);
+  const items = captures.map((c, i) => ({ label: `Foto ${i + 1} · ${new Date(c.createdAt).toLocaleString('de-DE')}`, value: c.id }));
+  const id = await sheet('Offene Aufnahmen', items);
+  if (!id) return;
+  const c = await db.getCapture(id);
+  if (!c) return;
+  const action = await sheet('Aufnahme', [{ label: 'Zuschneiden und übernehmen', value: 'use' },
+    { label: 'Aufnahme verwerfen', value: 'delete', danger: true }]);
+  if (action === 'use') startCrop(bookId, [new Blob([c.bytes], { type: c.type })], false,
+    { captureId: id, options: c.options, returnTo: `#/book/${bookId}` });
+  if (action === 'delete' && await ask({ title: 'Offene Aufnahme verwerfen?', buttons: [CANCEL, { label: 'Verwerfen', value: true, danger: true }] })) {
+    await db.deleteCapture(id); route();
+  }
 }
 
 // ---------- Zuschneiden ----------
@@ -1020,7 +1095,8 @@ async function viewCrop() {
   done();
   // Doppelseiten-Modus wird pro Buch gemerkt
   const spreadKey = `spread:${st.bookId}`;
-  let spread = !st.betterOf && localStorage.getItem(spreadKey) === '1';
+  let spread = !st.betterOf && (st.options?.spread ?? (localStorage.getItem(spreadKey) === '1'));
+  let rotated = false;
   const detect = () => (spread ? detectSpread(source) : [detectCorners(source)]);
   let quads = detect();
 
@@ -1123,6 +1199,7 @@ async function viewCrop() {
     const r = rotateCanvas(source, true);
     releaseCanvas(source);
     source = r;
+    rotated = true;
     quads = detect();
     fit();
   };
@@ -1141,62 +1218,54 @@ async function viewCrop() {
   const skip = main.querySelector('[data-action="skip"]');
   if (skip) skip.onclick = () => { releaseCanvas(source); nextCrop(); };
 
-  // Seite aufbereiten und in die Warteschlange stellen
-  async function store(warpedList) {
-    for (const warped of warpedList) await storeOne(warped);
-    releaseCanvas(source);
-    ocr.kick();
-  }
-  async function storeOne(warped) {
-    await storeScan(st.bookId, warped, { betterOf: st.betterOf || null });
-    st.added++;
-  }
-
-  // Unscharf? Dann nachfragen. true = trotzdem verwenden
-  async function blurCheck(warpedList) {
-    if (warpedList.every((w) => sharpness(w) >= SHARPNESS_MIN)) return true;
-    const use = await ask({ title: 'Foto unscharf', message: 'Das Foto wirkt unscharf oder verwackelt. Die Texterkennung wird dadurch deutlich schlechter.',
-      buttons: [{ label: 'Trotzdem verwenden', value: true }, { label: 'Neu fotografieren', value: false, primary: true }] });
-    if (!use) {
-      releaseCanvas(source);
-      if (st.returnTo) { cropState = null; location.hash = st.returnTo; } else if (st.fromCamera) { st.retake = true; location.hash = '#/next'; } else nextCrop();
-    }
-    return !!use;
-  }
-
-  main.querySelector('[data-action="ok"]').onclick = async () => {
-    let stop = busy('Seite wird aufbereitet …');
+  let processing = false;
+  onCleanup(() => { releaseCanvas(source); releaseCanvas(imgC); releaseCanvas(loupe); });
+  async function submit(next) {
+    if (processing) return;
+    processing = true;
+    captureWork++;
+    const active = () => main.isConnected && cropState === st;
+    const stop = busy('Seite wird aufbereitet …');
     try {
-      await new Promise((r) => setTimeout(r, 30));
-      const warped = quads.map((c) => warpPage(source, c));
-      stop();
-      if (!(await blurCheck(warped))) return;
-      stop = busy('Seite wird aufbereitet …');
-      await store(warped);
+      const book = await db.getBook(st.bookId);
+      const photo = !rotated && file instanceof Blob ? file : await canvasToBlob(source);
+      const opts = scanOptions(book, { ...st.options, quads, spread, betterOf: st.betterOf });
+      if (!st.captureId) {
+        st.captureId = await db.saveCapture(st.bookId, photo, opts);
+        window.dispatchEvent(new Event('capture-state'));
+      }
+      let result = await processPhoto(photo, opts, { allowMainThread: true });
+      if (result.review === 'blur') {
+        stop();
+        if (!active()) return;
+        const keep = await ask({ title: 'Foto unscharf', message: 'Dünne Zeichen können fehlen.',
+          buttons: [CANCEL, { label: 'Trotzdem übernehmen', value: true }] });
+        if (!keep) return;
+        result = await processPhoto(photo, { ...opts, allowBlur: true }, { allowMainThread: true });
+      }
+      st.added += await saveScans(st.bookId, result.pages, st.captureId);
+      st.captureId = null;
+      if (!active()) return;
+      if (st.returnTo) {
+        if (st.returnTo.startsWith('#/camera/') && camSession?.bookId === st.bookId) camSession.count += result.pages.length;
+        cropState = null;
+        location.hash = st.returnTo;
+      } else if (next) location.hash = '#/next';
+      else if (st.fromCamera) { cropState = null; location.hash = `#/book/${st.bookId}`; }
+      else nextCrop();
     } catch (e) {
       logError('crop', e);
-      toast('Fehler beim Aufbereiten: ' + (e.message || e));
+      toast('Aufnahme konnte nicht übernommen werden: ' + (e.message || e));
     } finally {
       stop();
+      captureWork--;
+      processing = false;
+      window.dispatchEvent(new Event('capture-state'));
     }
-    if (st.returnTo) { cropState = null; location.hash = st.returnTo; } else if (st.fromCamera) { cropState = null; location.hash = `#/book/${st.bookId}`; } else nextCrop();
-  };
-
-  // Speichern und sofort die Kamera für die nächste Seite öffnen.
-  // Die Kamera muss noch im selben Tippen geöffnet werden (Safari), daher erst danach speichern.
+  }
+  main.querySelector('[data-action="ok"]').onclick = () => submit(false);
   const okNext = main.querySelector('[data-action="ok-next"]');
-  if (okNext) okNext.onclick = () => {
-    let warped;
-    try { warped = quads.map((c) => warpPage(source, c)); } catch (e) { logError('crop', e); toast('Fehler beim Aufbereiten'); return; }
-    if (warped.some((w) => sharpness(w) < SHARPNESS_MIN)) {
-      blurCheck(warped).then(async (use) => { if (use) { await store(warped); location.hash = '#/next'; } });
-      return;
-    }
-    const picked = pickFiles({ camera: true });
-    location.hash = '#/next';
-    store(warped).catch((e) => { logError('crop', e); toast('Fehler beim Speichern: ' + (e.message || e)); });
-    picked.then((files) => { if (files.length) startCrop(st.bookId, files, true); });
-  };
+  if (okNext) okNext.onclick = () => submit(true);
 }
 
 function nextCrop() {
@@ -1237,125 +1306,176 @@ let camSession = null; // zählt die Seiten einer Kamerarunde (auch über das Zu
 const liveCameraAvailable = () => !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 
 async function viewCamera(bookId) {
+  const hash = location.hash;
   const book = await db.getBook(bookId);
+  if (location.hash !== hash) return;
   if (!book) { location.hash = '#/scanner'; return; }
   const spreadKey = `spread:${bookId}`;
   let spread = localStorage.getItem(spreadKey) === '1';
+  if (!camSession || camSession.bookId !== bookId) camSession = { bookId, count: 0 };
+  const session = camSession;
   $app.innerHTML = `<div class="cam">
-      <video playsinline muted autoplay data-role="video"></video>
-      <svg class="cam-overlay" data-role="overlay"></svg>
+      <video playsinline muted autoplay></video>
+      <svg class="cam-overlay" aria-hidden="true"></svg>
       <div class="cam-top">
         <a class="cam-btn" href="#/book/${bookId}">Fertig</a>
-        <span class="cam-count" data-role="count">${camSession && camSession.bookId === bookId ? camSession.count : 0} Seiten</span>
-        <button class="cam-btn ${spread ? 'active' : ''}" data-action="spread">📖 Doppelseite</button>
+        <span class="cam-count" aria-live="polite"></span>
+        <button class="cam-btn ${spread ? 'active' : ''}" data-action="spread">Doppelseite</button>
       </div>
-      <p class="cam-hint" data-role="hint">Seite ins Bild halten – der Rahmen zeigt, was erkannt wird.</p>
+      <p class="cam-hint" aria-live="polite">Kamera startet …</p>
       <div class="cam-bottom">
         <button class="cam-btn" data-action="system">Systemkamera</button>
-        <button class="shutter" data-action="shoot" aria-label="Auslösen"></button>
-        <span class="cam-thumb" data-role="thumb"></span>
+        <button class="shutter" data-action="shoot" disabled aria-label="Auslösen"></button>
+        <button class="cam-btn" data-action="retry" hidden>Neu starten</button>
       </div>
-      <div class="cam-flash" data-role="flash"></div>
     </div>`;
-  const $ = (sel) => $app.querySelector(sel);
-  const video = $('[data-role="video"]'), overlay = $('[data-role="overlay"]');
-  if (!camSession || camSession.bookId !== bookId) camSession = { bookId, count: 0 };
-  let stream = null, timer = null, stopped = false, count = camSession.count, saving = Promise.resolve();
+  const camera = $app.firstElementChild;
+  const $ = (sel) => camera.querySelector(sel);
+  const video = $('video'), overlay = $('svg'), hint = $('.cam-hint'), shoot = $('[data-action="shoot"]');
+  const spreadBtn = $('[data-action="spread"]'), retry = $('[data-action="retry"]');
+  let stream, timer, stopped = false, capturing = false, previewing = false;
+  let previous, matches = 0, lastFrame = 0, frameTime = -1;
+  const status = (working = false) => {
+    $('.cam-count').textContent = `${session.count} gespeichert${working ? ' · 1 in Arbeit' : ''}`;
+  };
+  status();
   const stop = () => {
     stopped = true;
     clearInterval(timer);
-    if (stream) stream.getTracks().forEach((t) => t.stop());
+    stream?.getTracks().forEach((t) => t.stop());
+    video.srcObject = null;
   };
   onCleanup(stop);
   document.body.classList.add('cam-open');
-  onCleanup(() => document.body.classList.remove('cam-open'));
-  const fallback = async (why) => {
+  ocr.pause(true);
+  onCleanup(() => { document.body.classList.remove('cam-open'); ocr.pause(false); });
+  $('.cam-top a').onclick = () => { stop(); camSession = null; };
+  retry.onclick = () => { stop(); route(); };
+  $('[data-action="system"]').onclick = async () => {
     stop();
-    if (why) toast(why);
     const files = await pickFiles({ camera: true });
+    if (location.hash !== hash) return;
     if (files.length) startCrop(bookId, files, true); else location.hash = `#/book/${bookId}`;
   };
-  $('[data-action="system"]').onclick = () => fallback();
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
-    });
-  } catch (e) {
+
+  function failed(e) {
+    stop();
+    shoot.disabled = true;
+    retry.hidden = false;
+    overlay.innerHTML = '';
+    hint.textContent = 'Kamera unterbrochen. Neu starten oder Systemkamera verwenden.';
     logError('kamera', e);
-    $('[data-role="hint"]').textContent = 'Kamera nicht verfügbar – bitte den Kamerazugriff erlauben oder die Systemkamera verwenden.';
+  }
+  try {
+    const open = navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } },
+    }).then((s) => {
+      if (stopped) s.getTracks().forEach((t) => t.stop());
+      else stream = s;
+      return s;
+    });
+    await within(open, 12000, 'Kamera antwortet beim Start nicht.');
+    if (stopped) return;
+    video.srcObject = stream;
+    await within(video.play(), 8000, 'Kein Kamerabild.');
+    if (stopped) return;
+    stream.getVideoTracks().forEach((t) => t.addEventListener('ended', () => {
+      if (!stopped) failed(new Error('Kamerastream beendet.'));
+    }, { once: true }));
+  } catch (e) {
+    if (!stopped) failed(e);
     return;
   }
-  if (stopped) { stream.getTracks().forEach((t) => t.stop()); return; }
-  video.srcObject = stream;
-  await video.play().catch(() => {});
-  await new Promise((r) => (video.videoWidth ? r() : video.addEventListener('loadedmetadata', r, { once: true })));
 
-  const grab = (maxSide) => {
-    const k = maxSide ? Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight)) : 1;
+  const grab = async (side, quality) => {
+    const k = Math.min(1, side / Math.max(video.videoWidth, video.videoHeight));
     const c = document.createElement('canvas');
     c.width = Math.round(video.videoWidth * k); c.height = Math.round(video.videoHeight * k);
-    c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-    return c;
+    try {
+      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+      return await within(canvasToBlob(c, 'image/jpeg', quality), 5000, 'Kamerabild konnte nicht gesichert werden.');
+    } finally { releaseCanvas(c); }
   };
-  const detect = (c) => (spread ? detectSpread(c) : [detectCorners(c)]);
-  // Video füllt den Bildschirm (object-fit: cover) – Koordinaten umrechnen
-  const toScreen = ([x, y]) => {
-    const vw = video.videoWidth, vh = video.videoHeight, sw = video.clientWidth, sh = video.clientHeight;
-    const s = Math.max(sw / vw, sh / vh);
-    return [x * vw * s - (vw * s - sw) / 2, y * vh * s - (vh * s - sh) / 2];
-  };
-  const drawLive = (quads, ok) => {
-    overlay.setAttribute('viewBox', `0 0 ${video.clientWidth} ${video.clientHeight}`);
-    overlay.innerHTML = quads.map((q) => `<polygon class="${ok ? 'live-ok' : 'live-bad'}" points="${q.map(toScreen).map((p) => p.join(',')).join(' ')}"/>`).join('');
-  };
-  timer = setInterval(() => {
-    if (stopped || document.hidden || !video.videoWidth) return;
-    const c = grab(400);
-    const qs = detect(c);
-    releaseCanvas(c);
-    drawLive(qs, qs.every(quadOk));
-  }, 500);
+  function draw(quads, good) {
+    // contain zeigt das vollständige Aufnahmebild. Der Rahmen nutzt denselben Ausschnitt.
+    const vw = video.videoWidth, vh = video.videoHeight, w = video.clientWidth, h = video.clientHeight;
+    const k = Math.min(w / vw, h / vh);
+    overlay.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    overlay.innerHTML = quads.map((q) => {
+      const points = q.map(([x, y]) => `${x * vw * k + (w - vw * k) / 2},${y * vh * k + (h - vh * k) / 2}`);
+      return `<polygon class="${good ? 'live-ok' : 'live-bad'}" points="${points.join(' ')}"/>`;
+    }).join('');
+  }
 
-  $('[data-action="spread"]').onclick = (e) => {
+  spreadBtn.onclick = () => {
     spread = !spread;
+    previous = null; matches = 0; draw([], false);
     localStorage.setItem(spreadKey, spread ? '1' : '0');
-    e.currentTarget.classList.toggle('active', spread);
-    toast(spread ? 'Doppelseite: beide Seiten werden getrennt erkannt' : 'Einzelseite');
+    spreadBtn.classList.toggle('active', spread);
+    spreadBtn.setAttribute('aria-pressed', String(spread));
   };
-  const flash = (cls) => { const f = $('[data-role="flash"]'); f.className = `cam-flash ${cls}`; setTimeout(() => { f.className = 'cam-flash'; }, 350); };
-  $('[data-action="shoot"]').onclick = async () => {
-    if (!video.videoWidth) return;
-    const frame = grab(0);
-    const qs = detect(frame);
-    if (!qs.every(quadOk)) {
-      // Seite nicht sicher erkannt: Ecken von Hand prüfen, danach zurück zur Kamera
-      stop();
-      cropState = { bookId, files: [frame], index: 0, fromCamera: true, added: 0, returnTo: `#/camera/${bookId}` };
-      location.hash = '#/crop';
-      return;
+  lastFrame = performance.now();
+  timer = setInterval(async () => {
+    if (stopped) return;
+    if (document.hidden) { lastFrame = performance.now(); return; }
+    if (video.currentTime !== frameTime) { frameTime = video.currentTime; lastFrame = performance.now(); }
+    if (!capturing && performance.now() - lastFrame > 5000) return failed(new Error('Kamerabild liefert keine neuen Frames.'));
+    if (capturing || previewing || !video.videoWidth) return;
+    previewing = true;
+    const mode = spread;
+    try {
+      const { quads, reliable } = await processPhoto(await grab(440, 0.75), { preview: true, spread: mode });
+      if (stopped || capturing || spread !== mode) return;
+      const stable = contourMotion(previous, quads) < 0.022;
+      matches = reliable ? (stable ? matches + 1 : 1) : 0;
+      const drawn = stable ? quads.map((q, j) => q.map((p, i) => p.map((v, k) => (v + previous[j][i][k]) / 2))) : quads;
+      previous = quads;
+      draw(drawn, matches >= 2);
+      hint.textContent = matches >= 2 ? 'Seitenränder erkannt.' : 'Seite ganz ins Bild halten. Ecken bei Bedarf prüfen.';
+    } catch (e) {
+      if (!stopped && !capturing) { matches = 0; previous = null; draw([], false); failed(e); }
+    } finally { previewing = false; }
+  }, 450);
+
+  shoot.disabled = false;
+  hint.textContent = 'Seite ganz ins Bild halten.';
+  shoot.onclick = async () => {
+    if (capturing || stopped || !video.videoWidth) return;
+    capturing = true;
+    captureWork++;
+    shoot.disabled = true;
+    spreadBtn.disabled = true;
+    const opts = scanOptions(book, { spread });
+    let captureId;
+    const started = performance.now();
+    status(true);
+    draw([], false);
+    hint.textContent = 'Foto wird gespeichert …';
+    try {
+      const photo = await grab(3200, 0.94);
+      captureId = await db.saveCapture(bookId, photo, opts);
+      hint.textContent = 'Seite wird aufbereitet …';
+      const result = await processPhoto(photo, opts);
+      if (result.review) {
+        if (!stopped && location.hash === hash) {
+          if (result.review === 'blur') toast('Foto möglicherweise unscharf.');
+          startCrop(bookId, [photo], true, { captureId, options: opts, returnTo: hash });
+        }
+        return;
+      }
+      session.count += await saveScans(bookId, result.pages, captureId);
+      if (!stopped) status();
+    } catch (e) {
+      logError('kamera-aufnahme', `${video.videoWidth}×${video.videoHeight}, ${session.count} Seiten gespeichert, ${Math.round(performance.now() - started)} ms: ${e.message || e}`);
+      toast(captureId ? 'Foto gesichert. Unter „Offene Aufnahmen“ erneut versuchen.' : 'Foto konnte nicht gespeichert werden.');
+    } finally {
+      captureWork--;
+      capturing = false;
+      matches = 0; previous = null;
+      if (!stopped) { shoot.disabled = false; spreadBtn.disabled = false; status(); }
+      window.dispatchEvent(new Event('capture-state'));
     }
-    const warped = qs.map((q) => warpPage(frame, q));
-    if (warped.some((w) => sharpness(w) < SHARPNESS_MIN)) {
-      releaseCanvas(frame);
-      flash('bad');
-      toast('Unscharf – bitte ruhig halten und nochmal auslösen');
-      return;
-    }
-    flash('ok');
-    count += warped.length;
-    camSession.count = count;
-    $('[data-role="count"]').textContent = `${count} ${count === 1 ? 'Seite' : 'Seiten'}`;
-    const thumb = grab(160);
-    $('[data-role="thumb"]').style.backgroundImage = `url(${thumb.toDataURL('image/jpeg', 0.6)})`;
-    releaseCanvas(thumb);
-    releaseCanvas(frame);
-    // nacheinander speichern, damit die Reihenfolge stimmt
-    saving = saving.then(async () => { for (const w of warped) await storeScan(bookId, w); ocr.kick(); })
-      .catch((e) => { logError('kamera', e); toast('Fehler beim Speichern: ' + (e.message || e)); });
   };
-  $app.querySelector('.cam-top a').onclick = async (e) => { e.preventDefault(); await saving; camSession = null; location.hash = `#/book/${bookId}`; };
-  $('[data-role="hint"]').textContent = `Grüner Rahmen = Seite erkannt. Auslösen, umblättern, auslösen … (${video.videoWidth}×${video.videoHeight})`;
 }
 
 // ---------- Wortkorrektur (Seite und Prüfmodus) ----------
@@ -1444,12 +1564,19 @@ async function wordDialog(page, span, { review = false, progress = '' } = {}) {
   const after = t.slice(b, b + 40).replace(/\s+/g, ' ');
   const media = await cropMedia(page, span.boxes);
   const unsure = span.u >= 0;
+  const currentWord = t.slice(a, b);
+  const fraction = spell.fixFraction(currentWord);
+  const suggestion = fraction?.t || (span.raw && span.raw !== currentWord ? span.raw : '');
   const buttons = review
     ? [{ label: 'Passt so', value: 'keep', primary: 'same' }, { label: 'Übernehmen', value: 'fix', primary: 'changed' }, { label: 'Überspringen', value: 'skip' }]
     : unsure ? [{ label: 'Passt so', value: 'keep', primary: 'same' }, { label: 'Übernehmen', value: 'fix', primary: 'changed' }]
       : [{ ...CANCEL, primary: 'same' }, { label: 'Übernehmen', value: 'fix', primary: 'changed' }];
-  return ask({ title: progress || (unsure ? 'Unsicheres Wort' : 'Wort korrigieren'), media, focus: false,
-    message: `…${before}[ ${t.slice(a, b)} ]${after}…`, input: { value: t.slice(a, b) }, buttons });
+  if (suggestion && suggestion !== currentWord) buttons.push({
+    label: fraction ? `Vorschlag: ${suggestion}` : `OCR-Fassung: ${suggestion}`, value: 'suggest',
+  });
+  const result = await ask({ title: progress || (unsure ? 'Unsicheres Wort' : 'Wort korrigieren'), media, focus: false, compact: true,
+    message: `…${before}[ ${currentWord} ]${after}…`, input: { value: currentWord }, buttons });
+  return result?.value === 'suggest' ? { value: 'fix', text: suggestion } : result;
 }
 
 // Wort korrigieren bzw. bestätigen, daraus lernen, Rückgängig anbieten. true = geändert
@@ -1589,7 +1716,7 @@ async function viewPage(id, params) {
   const page = await db.getPage(id);
   if (!page) { location.hash = '#/scanner'; return; }
   const book = await db.getBook(page.bookId);
-  const pages = sortPages(await db.listPages(page.bookId));
+  const pages = sortPages(await db.listPages(page.bookId, { metadataOnly: true }));
   const idx = pages.findIndex((p) => p.id === id);
   const prev = pages[idx - 1], next = pages[idx + 1];
   const query = params.get('q') || '';
@@ -1678,7 +1805,7 @@ async function viewPage(id, params) {
       $body.innerHTML = `<div class="center"><p>Die Erkennung ist fehlgeschlagen.</p><p class="muted">${esc(page.error || '')}</p>
         ${page.image ? '<button class="btn primary" data-action="retry">Erneut versuchen</button>' : ''}</div>`;
       const r = $body.querySelector('[data-action="retry"]');
-      if (r) r.onclick = async () => { page.status = 'queued'; await db.savePage(page); ocr.kick(); renderRead(); };
+      if (r) r.onclick = async () => { page.status = 'queued'; delete page.ocrRetries; await db.savePage(page); ocr.kick(); renderRead(); };
       return;
     }
     $body.innerHTML = `
@@ -1720,20 +1847,21 @@ async function viewPage(id, params) {
   }
 
   function renderEdit() {
-    // ungefähr an derselben Stelle weiterlesen
     const art = $body.querySelector('[data-role="text"]');
-    const ratio = art ? Math.max(0, Math.min(1, (window.scrollY - (art.offsetTop - 80)) / Math.max(1, art.offsetHeight))) : 0;
+    const rect = art?.getBoundingClientRect();
+    const top = pane ? pane.el.getBoundingClientRect().bottom + 12 : 96;
+    const start = rect && rect.top < top
+      ? Math.max(0, textOffsetAt(art, rect.left + 12, Math.min(rect.bottom - 1, top))) : 0;
     editing = true;
     $done.hidden = false; $menu.hidden = true;
     main.classList.add('editing');
     $body.innerHTML = `
-      <p class="legend">In den Text tippen, um zu schreiben. Mit „Fertig“ oben rechts beenden.</p>
-      <textarea class="editor" data-role="editor" spellcheck="true" lang="de" autocapitalize="sentences">${esc(page.text || '')}</textarea>`;
+      <label class="legend" for="page-editor">Mit „Fertig“ zur Lesefassung zurückkehren.</label>
+      <textarea id="page-editor" class="editor" data-role="editor" spellcheck="true" lang="de" autocapitalize="sentences">${esc(page.text || '')}</textarea>`;
     const ta = $body.querySelector('[data-role="editor"]');
-    // Feld wächst mit dem Text: gescrollt wird die Seite, so bleibt alles bis zum Ende erreichbar
-    const grow = () => { ta.style.height = 'auto'; ta.style.height = `${ta.scrollHeight + 4}px`; };
-    grow();
-    window.scrollTo(0, ta.offsetTop - 80 + ratio * ta.offsetHeight);
+    ta.setSelectionRange(start, start);
+    ta.scrollTop = start ? (start / Math.max(1, ta.value.length)) * (ta.scrollHeight - ta.clientHeight) : 0;
+    ta.scrollIntoView({ block: 'nearest' });
     const textAtStart = page.text || '';
     let learnedDone = false;
     const learnEdit = async () => {
@@ -1745,40 +1873,63 @@ async function viewPage(id, params) {
       await db.saveBook(book);
       return pairs;
     };
-    let timer;
-    const save = async () => {
+    let timer, pending = Promise.resolve();
+    const save = () => {
       clearTimeout(timer);
-      const v = ta.value;
-      if (v === page.text) return;
-      // Positionen (gelbe/grüne/blaue Wörter, Wortrahmen) mitführen statt sie zu verwerfen
-      const [a, b, n] = textDiff(page.text || '', v);
-      page.text = v;
-      spliceSpans(page, a, b, n);
-      let s0 = a, e0 = a + n;
-      while (s0 < e0 && /\s/.test(v[s0])) s0++;
-      while (e0 > s0 && /\s/.test(v[e0 - 1])) e0--;
-      if (s0 < e0 && e0 - s0 < 60 && !v.slice(s0, e0).includes('\n')) {
-        const [wa, wb] = wordBounds(v, s0, e0);
-        page.marks = [...page.marks.filter((m) => m[1] <= wa || m[0] >= wb), [wa, wb, 'fix']].sort((x, y) => x[0] - y[0]);
-      }
-      page.edited = true;
-      await db.savePage(page);
+      pending = pending.catch(() => {}).then(async () => {
+        const v = ta.value;
+        if (v === page.text) return;
+        const next = { ...page, text: v, edited: true };
+        const [a, b, n] = textDiff(page.text || '', v);
+        spliceSpans(next, a, b, n);
+        let s0 = a, e0 = a + n;
+        while (s0 < e0 && /\s/.test(v[s0])) s0++;
+        while (e0 > s0 && /\s/.test(v[e0 - 1])) e0--;
+        if (s0 < e0 && e0 - s0 < 60 && !v.slice(s0, e0).includes('\n')) {
+          const [wa, wb] = wordBounds(v, s0, e0);
+          next.marks = [...(next.marks || []).filter((m) => m[1] <= wa || m[0] >= wb), [wa, wb, 'fix']].sort((x, y) => x[0] - y[0]);
+        }
+        if (!await db.savePage(next, { ifRevision: page.revision || 0 }))
+          throw new Error('Die Seite wurde zwischenzeitlich geändert. Bitte den bearbeiteten Text kopieren.');
+        Object.assign(page, next);
+      });
+      return pending;
     };
-    ta.oninput = () => { grow(); clearTimeout(timer); timer = setTimeout(save, 600); };
-    // Schreibposition -> Seitenbild
+    const saveFailed = (e) => { logError('editor', e); toast(e.message || 'Die Änderung konnte nicht gespeichert werden.'); };
+    ta.oninput = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => save().catch(saveFailed), 600);
+    };
     const caretSync = () => { if (pane && document.activeElement === ta) pane.syncTo(ta.selectionStart); };
     ta.addEventListener('keyup', caretSync);
     ta.addEventListener('click', caretSync);
-    const finish = async () => { await save(); await learnEdit(); };
-    onCleanup(finish);
+    onCleanup(async () => { if (editing) { await save().catch(saveFailed); await learnEdit(); } });
     $done.onclick = async () => {
+      const cursor = ta.selectionStart;
+      try { await save(); } catch (e) { saveFailed(e); return; }
       ta.blur();
-      await save();
-      const y = window.scrollY;
       renderRead();
-      window.scrollTo(0, y);
+      requestAnimationFrame(() => {
+        const text = $body.querySelector('[data-role="text"]');
+        if (!text?.isConnected) return;
+        const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
+        let remaining = cursor;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (remaining > node.length) { remaining -= node.length; continue; }
+          const range = document.createRange();
+          range.setStart(node, remaining);
+          range.collapse(true);
+          const rect = range.getBoundingClientRect();
+          if (rect.height) {
+            const paneBottom = pane?.el.getBoundingClientRect().bottom || 72;
+            window.scrollBy(0, rect.top - Math.max(112, paneBottom + 18));
+          }
+          pane?.syncTo(cursor);
+          break;
+        }
+      });
       const pairs = await learnEdit();
-      if (book && pairs.length) await offerApply(book, id, pairs);
+      if (book && pairs.length && main.isConnected) await offerApply(book, id, pairs);
     };
   }
 
@@ -1804,7 +1955,8 @@ async function viewPage(id, params) {
       { label: 'Seitenzahl ändern', value: 'label' },
     ];
     if (page.ocr) items.push({ label: page.edited ? 'Änderungen verwerfen (neu umwandeln)' : 'Neu umwandeln', value: 'redo' });
-    if (page.image && page.status === 'done') items.push({ label: 'Text neu erkennen (aus Seitenbild)', value: 'reocr' });
+    if ((page.image || (page.original && page.scanQuad)) && page.status === 'done') items.push({
+      label: page.original && page.scanQuad ? 'Text neu erkennen (aus Aufnahme)' : 'Text neu erkennen (aus Seitenbild)', value: 'reocr' });
     if (page.status === 'done') items.push({ label: 'Noch ein Foto dieser Seite (besseres behalten)', value: 'another' });
     items.push({ label: 'Text kopieren', value: 'copy' });
     if (page.image && page.status === 'done') items.push({ label: `Nur Seitenbild löschen (${mb(page.image.size || 0)})`, value: 'dropImage' });
@@ -1826,10 +1978,21 @@ async function viewPage(id, params) {
     } else if (c === 'reocr') {
       if (page.edited && !(await ask({ title: 'Neu erkennen?', message: 'Deine Korrekturen an dieser Seite gehen dabei verloren.',
         buttons: [CANCEL, { label: 'Neu erkennen', value: true, danger: true }] }))) return;
-      Object.assign(page, { status: 'queued', edited: false, marks: [] });
-      await db.savePage(page);
-      ocr.kick();
-      renderRead();
+      const stop = busy('Neuerkennung wird vorbereitet …');
+      const rev = page.revision || 0;
+      try {
+        const replacement = page.original && page.scanQuad
+          ? (await processPhoto(page.original, scanOptions(book || {}, {
+            quads: [page.scanQuad], keepOriginal: true, allowBlur: true,
+          }), { allowMainThread: true })).pages[0] : {};
+        const next = { ...page, ...replacement, label: page.label, status: 'queued',
+          ocrQuality: settings.ocrQuality, edited: false, marks: [] };
+        if (!await db.savePage(next, { ifRevision: rev })) throw new Error('Die Seite wurde inzwischen geändert.');
+        Object.assign(page, next);
+        ocr.kick().catch((e) => logError('ocr', e));
+        renderRead();
+      } catch (e) { toast(e.message || 'Neuerkennung fehlgeschlagen.'); }
+      finally { stop(); }
     } else if (c === 'copy') {
       copyText(page.text || '');
     } else if (c === 'another') {
@@ -1976,7 +2139,7 @@ async function viewSettings() {
     usage = `${(e.usage / 1048576).toFixed(1)} MB belegt`;
   }
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
-  const timed = (await db.allPages()).filter((p) => p.ms).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 10);
+  const timed = (await db.allPages({ metadataOnly: true })).filter((p) => p.ms).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 10);
   const avg = timed.length ? (timed.reduce((s, p) => s + p.ms, 0) / timed.length / 1000).toFixed(1).replace('.', ',') : null;
   const main = layout({
     title: 'Einstellungen',
@@ -1997,6 +2160,14 @@ async function viewSettings() {
         <span>Serienmodus (Kamera in der App)<br><small>Auslösen, umblättern, auslösen – Ecken nur prüfen, wenn die Seite nicht sicher erkannt wurde. Aus: Systemkamera mit voller Fotoauflösung.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="keepImages" ${settings.keepImages ? 'checked' : ''}>
         <span>Seitenbilder behalten<br><small>Zeigt beim Korrigieren den Ausschnitt aus der Buchseite und erlaubt eine neue Erkennung. Etwa 0,1–0,2 MB pro Seite; im Buchmenü wieder löschbar.</small></span></label>
+      <label class="toggle"><input type="checkbox" data-set="keepOriginal" ${settings.keepOriginal ? 'checked' : ''}>
+        <span>Aufnahme zusätzlich behalten<br><small>Benötigt mehr Speicher und ermöglicht spätere Bildaufbereitung.</small></span></label>
+      <label class="toggle">OCR-Modus
+        <select data-action="quality" aria-label="OCR-Modus">
+          ${[['fast', 'Schnell'], ['balanced', 'Ausgewogen'], ['quality', 'Qualität']].map(([value, name]) =>
+            `<option value="${value}" ${settings.ocrQuality === value ? 'selected' : ''}>${name}</option>`).join('')}
+        </select>
+      </label>
       <label class="toggle"><input type="checkbox" data-set="spell" ${settings.spell ? 'checked' : ''}>
         <span>Wörterbuch-Korrektur<br><small>Behebt typische Fraktur-Verwechslungen (z.&nbsp;B. „Zitze“ → „Hitze“) und markiert unbekannte Wörter.</small></span></label>
       <label class="toggle"><input type="checkbox" data-set="pageMarkers" ${settings.pageMarkers ? 'checked' : ''}>
@@ -2068,6 +2239,7 @@ async function viewSettings() {
     else if (choice === 'show') location.hash = '#/log';
     else if (choice === 'clear') { clearLog(); route(); }
   };
+  main.querySelector('[data-action="quality"]').onchange = (e) => { settings.ocrQuality = e.target.value; saveSettings(); };
   main.querySelectorAll('[data-set]').forEach((el) => {
     el.onchange = () => { settings[el.dataset.set] = el.checked; saveSettings(); };
   });
@@ -2079,8 +2251,7 @@ async function viewSettings() {
       if (p.status !== 'done' || p.edited || !p.ocr) continue;
       const r = await remodernize(p.ocr, books.get(p.bookId));
       setConversion(p, r);
-      await db.savePage(p);
-      n++;
+      if (await db.savePage(p, { ifRevision: p.revision || 0 })) n++;
     }
     stop();
     toast(`${n} Seiten neu umgewandelt`);
@@ -2089,18 +2260,8 @@ async function viewSettings() {
   main.querySelector('[data-action="restore"]').onclick = () => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'application/json,.json';
-    input.onchange = async () => {
-      try {
-        const data = JSON.parse(await input.files[0].text());
-        if (!(await ask({ title: 'Sicherung einspielen?', message: `${data.books?.length || 0} Bücher und ${data.pages?.length || 0} Seiten. Gleiche Bücher/Seiten auf diesem iPhone werden dabei überschrieben.`,
-          buttons: [CANCEL, { label: 'Einspielen', value: true, primary: true }] }))) return;
-        await db.importAll(data);
-        toast('Sicherung wiederhergestellt');
-      } catch (e) {
-        ask({ title: 'Wiederherstellen fehlgeschlagen', message: String(e.message || e) });
-      }
-    };
+    input.accept = 'application/json,application/zip,.json,.zip';
+    input.onchange = () => { if (input.files[0]) restoreBackup(input.files[0]); };
     input.click();
   };
 }
@@ -2160,34 +2321,66 @@ ocr.onUpdate(async (ev) => {
 });
 window.addEventListener('hashchange', route);
 route();
-// Seitenbilder als Bytes statt Blob speichern (Safari-Fehler beim erneuten Speichern), danach verkleinern
-db.migrateImages().catch((e) => logError('bild-umstellung', e))
-  .finally(() => setTimeout(() => shrinkStoredImages().catch((e) => logError('bild', e)), 4000));
-if (!localStorage.getItem('pnum3')) {
-  setTimeout(async () => {
-    try {
-      const n = await findMissingPageNumbers();
-      localStorage.setItem('pnum3', '1');
-      if (n) { toast(`${n} ${n === 1 ? 'Seitenzahl' : 'Seitenzahlen'} nachträglich gefunden`, 4000); route(); }
-    } catch (e) { logError('seitenzahl', e); }
-  }, 6000);
-}
+// Migration und Altbestände im Leerlauf bearbeiten.
 setTimeout(async () => {
-  for (const p of await db.allPages()) if (p.betterOf && (p.status === 'done' || p.status === 'error')) await resolveCandidate(p).catch((e) => logError('zweitfoto', e));
-}, 2500);
-ocr.resume();
+  const busyNow = () => document.hidden || captureWork || document.querySelector('.cam, .crop, .editing, .dialog-wrap, .sheet-wrap, .busy');
+  try {
+    if (busyNow()) return;
+    if (!localStorage.getItem('media-v2')) {
+      await db.migrateImages({ canContinue: () => !busyNow() });
+      if (!busyNow()) localStorage.setItem('media-v2', '1');
+    }
+    if (busyNow()) return;
+    const pending = (await db.allPages({ metadataOnly: true })).filter((p) => p.betterOf && ['done', 'error'].includes(p.status));
+    for (const p of pending) {
+      if (busyNow()) break;
+      const full = await db.getPage(p.id);
+      if (full) await resolveCandidate(full);
+    }
+  } catch (e) { logError('datenpflege', e); }
+}, 4500);
+ocr.resume().catch((e) => logError('ocr-start', e));
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.register('sw.js').catch((e) => logError('sw', e));
-  // Neue Version wurde im Hintergrund geladen
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController) return;
+  let accepted = false;
+  function showUpdate(registration) {
+    if (!registration.waiting || document.querySelector('.update')) return;
     const t = document.createElement('button');
     t.className = 'toast show update';
     t.textContent = 'Neue Version verfügbar – tippen zum Laden';
-    t.onclick = () => location.reload();
+    t.onclick = () => {
+      if (captureWork || document.querySelector('.cam, .crop, .editing, .dialog-wrap, .sheet-wrap, .busy')) {
+        toast('Aktualisieren ist nach Abschluss der Bearbeitung möglich.');
+        return;
+      }
+      if (!registration.waiting) return;
+      accepted = true;
+      t.disabled = true;
+      registration.waiting.postMessage({ type: 'activate-update' });
+    };
     toastHost().appendChild(t);
+  }
+  navigator.serviceWorker.register('sw.js').then((r) => {
+    showUpdate(r);
+    r.addEventListener('updatefound', () => {
+      const installing = r.installing;
+      installing?.addEventListener('statechange', () => {
+        if (installing.state === 'installed' && navigator.serviceWorker.controller) showUpdate(r);
+      });
+    });
+  }).catch((e) => logError('sw', e));
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (accepted) location.reload();
+    else if (hadController) {
+      const t = document.createElement('button');
+      t.className = 'toast show update';
+      t.textContent = 'Neue Version verfügbar – tippen zum Laden';
+      t.onclick = () => {
+        if (!captureWork && !document.querySelector('.cam, .crop, .editing, .dialog-wrap, .sheet-wrap, .busy')) location.reload();
+      };
+      if (!document.querySelector('.update')) toastHost().appendChild(t);
+    }
   });
 }
 

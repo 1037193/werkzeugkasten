@@ -32,23 +32,49 @@ function lineQuality(words) {
 const endsWithBreak = (w) => w && w.t.length > 1 && HYPHENS.test(w.t);
 const joinWords = (a, b) => { a.t = a.t.replace(HYPHENS, '') + b.t; a.c = Math.min(a.c, b.c); a.bs = [...(a.bs || []), ...(b.bs || [])]; };
 
+function joinSpacedLetters(words) {
+  const out = [];
+  for (let i = 0; i < words.length;) {
+    let end = i + 1;
+    const letter = (w) => /^\p{L}$/u.test(w?.t || '') && w.bs.length === 1;
+    if (letter(words[i])) {
+      while (letter(words[end])) {
+        const [, y0, x1, y1] = words[end - 1].bs[0];
+        const [x0, top, , bottom] = words[end].bs[0];
+        const height = Math.min(y1 - y0, bottom - top);
+        if (height <= 0 || Math.min(y1, bottom) - Math.max(y0, top) < height * .6 ||
+            x0 - x1 > height * .7 || x0 < x1 - height * .15) break;
+        end++;
+      }
+    }
+    const group = words.slice(i, end);
+    if (group.length >= 4) {
+      out.push({ t: group.map((w) => w.t).join(''), c: Math.min(68, ...group.map((w) => w.c)), bs: group.flatMap((w) => w.bs) });
+    } else out.push(...group);
+    i = end;
+  }
+  return out;
+}
+
 export function modernize(ocr, { flow = true, spell = null, learned = null } = {}) {
   // paras: Liste von Absätzen; Absatz = Liste von Zeilen; Zeile = Liste von {t, c}
   const paras = [];
+  const warnings = [];
+  let weakLines = 0;
 
   for (const para of ocr.paras || []) {
     const lines = [];
     for (const line of para.lines || []) {
       const raw = (line.words || []).filter((w) => w[0] && w[0].trim());
-      if (!raw.length || lineQuality(raw) < 30) continue; // reiner Zeichensalat
-      const words = raw.map(([t, c, x0, y0, x1, y1]) => ({ t: fixWord(t), c, bs: x1 != null ? [[x0, y0, x1, y1]] : [] }))
+      if (!raw.length) continue;
+      const weak = lineQuality(raw) < 30;
+      if (weak) weakLines++;
+      const words = raw.map(([t, c, x0, y0, x1, y1]) => ({ t: fixWord(t), c: weak ? Math.min(c, 29) : c, bs: x1 != null ? [[x0, y0, x1, y1]] : [] }))
         // einzelne Störzeichen (Flecken, Randmarken) weglassen, Gedankenstriche behalten
-        .filter((w) => w.t && (/[\p{L}\d–]/u.test(w.t)));
-      if (words.length) lines.push(words);
+        .filter((w) => w.t && (/[\p{L}\d–.,:;!?%½¼¾⅛⅓]/u.test(w.t) || weak));
+      if (words.length) lines.push(joinSpacedLetters(words));
     }
     if (!lines.length) continue;
-    // einzelnes, kurzes, unsicheres Wort als eigener Absatz: meist Randgekritzel oder Fleck
-    if (lines.length === 1 && lines[0].length === 1 && lines[0][0].c < 50 && lines[0][0].t.length <= 4 && !/\d/.test(lines[0][0].t)) continue;
 
     // Überschriften bleiben eigene Absätze
     if (para.heading) { const h = lines.flat(); h.heading = true; paras.push(flow ? [h] : lines); paras[paras.length - 1].heading = true; continue; }
@@ -117,23 +143,27 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
       const m = before.match(/^([^\p{L}\d½¼¾⅛⅓]*)(.*?)([^\p{L}\d½¼¾⅛⅓]*)$/u);
       const core = m ? m[2] : before;
       const fx = core && Object.prototype.hasOwnProperty.call(learned.fix, core) ? learned.fix[core] : null;
-      if (fx) {
+      if (fx && !/[\d½¼¾⅛⅓%]/.test(core + fx.to)) {
         w.t = m[1] + fx.to + m[3];
         // Zahlen nie still ersetzen; sonst erst ab mehrfacher Bestätigung unmarkiert
         w.c = fx.n >= learned.sureAfter && !/[\d½¼¾⅛⅓%]/.test(core + fx.to) ? Math.max(w.c, UNCERTAIN_BELOW) : Math.min(w.c, 60);
         corrections.push([before, w.t]);
         continue;
       }
-      if (core && learned.words.has(lkey(core))) { w.c = Math.max(w.c, UNCERTAIN_BELOW); continue; }
+      if (core && learned.words.has(lkey(core))) continue;
     }
     if (!useSpell) continue;
     const f = spell.fixFraction(w.t);
-    if (f) { w.t = f.t; w.c = Math.min(w.c, 60); continue; }
+    if (f || /[\d½¼¾⅛⅓%]/.test(w.t)) {
+      // Ein Prozentzeichen oder ein Bruch darf durch den Wörterbuchmodus nicht geändert werden.
+      if (f || w.c < 90) w.c = Math.min(w.c, 60);
+      continue;
+    }
     const r = spell.correctToken(w.t, w.c);
     if (r.changed) {
       w.t = r.t;
       // sichere Korrekturen nicht markieren, unsichere immer
-      w.c = r.sure ? Math.max(w.c, UNCERTAIN_BELOW) : Math.min(w.c, 60);
+      w.c = Math.min(w.c, 60);
       corrections.push([before, w.t]);
     } else if (!r.known) w.c = Math.min(w.c, 60); // Wort unbekannt → prüfen lassen
   }
@@ -148,7 +178,7 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
       if (li) text += '\n';
       words.forEach((w, wi) => {
         if (wi) text += ' ';
-        if (w.c < UNCERTAIN_BELOW && /[\p{L}\d]/u.test(w.t)) {
+        if (w.c < UNCERTAIN_BELOW) {
           const u = [text.length, text.length + w.t.length, w.raw && w.raw !== w.t ? w.raw : ''];
           if (w.bs && w.bs.length) u.push(w.bs);
           uncertain.push(u);
@@ -159,7 +189,8 @@ export function modernize(ocr, { flow = true, spell = null, learned = null } = {
     });
   });
   const headings = paras.filter((p) => p.heading).map((lines) => lines.map((ws) => ws.map((w) => w.t).join(' ')).join('\n'));
-  return { text, uncertain, corrections, headings, wmap };
+  if (weakLines) warnings.push(`${weakLines} Druckzeilen wurden mit niedriger Sicherheit erkannt. Bitte im Bild prüfen.`);
+  return { text, uncertain, corrections, headings, wmap, warnings };
 }
 
 // ---------- Seitenzahl ----------

@@ -3,6 +3,7 @@
 import * as db from './db.js';
 import { modernize, extractPageNumber, strictNumber } from './modernize.js';
 import { inkClusters } from './image.js';
+import { within } from './scan-client.js';
 import { logError } from './log.js';
 import * as spell from './spell.js';
 import * as learn from './learn.js';
@@ -37,6 +38,22 @@ window.addEventListener('pagehide', () => markBusy(false));
 
 let poolPromise = null;
 let running = false;
+let paused = false;
+export function pause(on) {
+  paused = on;
+  if (!on) kick().catch((e) => logError('ocr', e));
+}
+
+class RecognitionTimeout extends Error {}
+async function recognize(worker, image, options, output) {
+  try {
+    return await within(worker.recognize(image, options, output), 65000,
+      'Die Texterkennung für diesen Bildbereich antwortet nicht.');
+  } catch (e) {
+    if (!String(e.message).includes('antwortet nicht')) throw e;
+    throw new RecognitionTimeout(e.message);
+  }
+}
 export const isBusy = () => running || tasks.length > 0 || jobs.size > 0;
 const listeners = new Set();
 
@@ -47,7 +64,7 @@ export function onUpdate(fn) {
 
 function emit(ev) {
   for (const fn of listeners) {
-    try { fn(ev); } catch (e) { console.error(e); }
+    try { Promise.resolve(fn(ev)).catch((e) => logError('ocr-event', e)); } catch (e) { logError('ocr-event', e); }
   }
 }
 
@@ -141,24 +158,32 @@ async function feed() {
   if (feeding) return feeding;
   feeding = (async () => {
     while (tasks.length < WORKERS) {
-      const queued = (await db.pagesByStatus('queued')).filter((p) => !jobs.has(p.id));
-      const page = queued[0];
-      if (!page) break;
+      if (paused || jobs.size >= WORKERS) break;
+      const queued = (await db.pagesByStatus('queued', { metadataOnly: true })).find((p) => !jobs.has(p.id));
+      if (!queued) break;
+      const page = await db.getPage(queued.id);
+      if (!page || page.status !== 'queued') continue;
       const job = { page, results: [], remaining: 0, t0: performance.now(), canvas: null };
-      jobs.set(page.id, job);
       page.status = 'processing';
-      await db.savePage(page);
-      const bitmap = await createImageBitmap(page.image);
-      job.canvas = document.createElement('canvas');
-      job.canvas.width = bitmap.width; job.canvas.height = bitmap.height;
-      job.canvas.getContext('2d').drawImage(bitmap, 0, 0);
-      if (bitmap.close) bitmap.close();
+      if (!await db.savePage(page, { ifStatus: 'queued', ifRevision: page.revision || 0 })) continue;
+      jobs.set(page.id, job);
+      try {
+        const bitmap = await within(createImageBitmap(page.image), 10000, 'Seitenbild konnte nicht geladen werden.');
+        try {
+          job.canvas = document.createElement('canvas');
+          job.canvas.width = bitmap.width; job.canvas.height = bitmap.height;
+          job.canvas.getContext('2d').drawImage(bitmap, 0, 0);
+        } finally { bitmap.close?.(); }
+      } catch (e) {
+        await finish(job, e);
+        continue;
+      }
       const regions = page.regions && page.regions.length ? page.regions : [null];
       job.remaining = regions.length;
       job.total = regions.length;
       regions.forEach((r, idx) => {
         const { cont, ...rect } = r || {};
-        tasks.push({ pageId: page.id, idx, rect: r ? rect : null, cont: !!cont });
+        tasks.push({ pageId: page.id, job, idx, rect: r ? rect : null, cont: !!cont });
       });
       emit({ type: 'start', pageId: page.id, bookId: page.bookId });
     }
@@ -192,7 +217,7 @@ export async function marginPageNumber(w, canvas, ocr) {
       const ctx = img.getContext('2d');
       ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, img.width, img.height);
       ctx.drawImage(canvas, c.left, c.top, c.width, c.height, pad, pad, Math.round(c.width * k), Math.round(c.height * k));
-      const { data } = await w.recognize(img, {}, { text: true });
+      const { data } = await recognize(w, img, {}, { text: true });
       img.width = 0; img.height = 0;
       const n = strictNumber((data.text || '').trim());
       if (n != null && data.confidence >= 40 && (!best || data.confidence > best.conf)) best = { n, conf: data.confidence };
@@ -227,17 +252,67 @@ export async function marginNumbers(pages, onEach) {
   }
 }
 
+// Diagnose für klar gedruckte Zeilen innerhalb des erkannten Textbereichs.
+function uncoveredLines(canvas, results) {
+  const size = 460;
+  const scale = Math.min(1, size / Math.max(canvas.width, canvas.height));
+  const small = document.createElement('canvas');
+  small.width = Math.max(1, Math.round(canvas.width * scale));
+  small.height = Math.max(1, Math.round(canvas.height * scale));
+  try {
+    const { width, height } = small;
+    const ctx = small.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(canvas, 0, 0, width, height);
+    const rgba = ctx.getImageData(0, 0, width, height).data;
+    let missing = 0;
+    for (const region of results) {
+      const boxes = (region || []).flatMap((p) => p.lines.map((l) => l.box)).filter((b) => b?.length === 4);
+      if (boxes.length < 4) continue;
+      const left = Math.max(0, Math.floor(Math.min(...boxes.map((b) => b[0])) * scale));
+      const right = Math.min(width, Math.ceil(Math.max(...boxes.map((b) => b[2])) * scale));
+      const first = Math.max(0, Math.floor(Math.min(...boxes.map((b) => b[1])) * scale));
+      const last = Math.min(height, Math.ceil(Math.max(...boxes.map((b) => b[3])) * scale));
+      const heights = boxes.map((b) => (b[3] - b[1]) * scale).sort((a, b) => a - b);
+      const usual = heights[Math.floor(heights.length / 2)];
+      if (right - left < 45 || usual < 2) continue;
+      let start = -1;
+      for (let y = first; y <= last; y++) {
+        let dark = 0;
+        if (y < last) for (let x = left; x < right; x++) if (rgba[(y * width + x) * 4] < 128) dark++;
+        if (dark >= (right - left) * .065) {
+          if (start < 0) start = y;
+        } else if (start >= 0) {
+          const center = (start + y) / 2;
+          const covered = boxes.some((b) => center >= b[1] * scale - usual * .4 && center <= b[3] * scale + usual * .4);
+          if (!covered && y - start >= usual * .45 && y - start <= usual * 1.7) missing++;
+          start = -1;
+        }
+      }
+    }
+    return missing;
+  } finally { small.width = 0; small.height = 0; }
+}
+
 async function finish(job, error, w = null) {
   const page = job.page;
-  let marginNum = null;
+  let marginNum = null, gaps = 0;
+  if (!error && job.canvas && pageQuality(page) !== 'fast') {
+    try { gaps = uncoveredLines(job.canvas, job.results); } catch (e) { logError('ocr-zeilen', e); }
+  }
   if (!error && w && !page.label) {
     try {
       const { number, ocr } = extractPageNumber({ paras: job.results.flat() });
-      if (number == null) marginNum = await marginPageNumber(w, job.canvas, ocr);
-    } catch (e) { logError('seitenzahl-rand', e); }
+      if (number == null && !paused) marginNum = await marginPageNumber(w, job.canvas, ocr);
+    } catch (e) { if (e instanceof RecognitionTimeout) throw e; logError('seitenzahl-rand', e); }
   }
   if (job.canvas) { job.canvas.width = 0; job.canvas.height = 0; }
   jobs.delete(page.id);
+  if (error instanceof RecognitionTimeout && (page.ocrRetries || 0) < 1) {
+    page.ocrRetries = (page.ocrRetries || 0) + 1;
+    page.status = 'queued';
+    await db.savePage(page, { ifStatus: 'processing', ifRevision: page.revision || 0 });
+    return;
+  }
   if (error) {
     console.error(error);
     logError('ocr-page', error);
@@ -248,36 +323,41 @@ async function finish(job, error, w = null) {
     const settings = JSON.parse(localStorage.getItem('settings') || '{}');
     if (settings.spell !== false) await spell.ready().catch((e) => logError('wortliste', e));
     const book = await db.getBook(page.bookId);
-    const { text, uncertain, headings, wmap } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
-    Object.assign(page, { ocr, text, uncertain, wmap, marks: [], edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
+    const { text, uncertain, headings, wmap, warnings } = modernize(ocr, { flow: settings.flow !== false, spell: settings.spell === false ? null : spell, learned: book ? learn.context(book) : null });
+    if (gaps) warnings.push(`Mögliche Textlücken: ${gaps}. Bitte mit dem Seitenbild vergleichen.`);
+    if (!text.trim() || job.results.some((region) => region && !region.length)) warnings.push('Mindestens ein Bildbereich wurde ohne Text erkannt.');
+    Object.assign(page, { ocr, text, uncertain, wmap, warnings, marks: [], edited: false, status: 'done', ms: Math.round(performance.now() - job.t0) });
     const pnum = number != null ? number : marginNum;
     if (pnum != null && !page.label) page.label = String(pnum);
     // Seitenbild nur behalten, wenn gewünscht (für Bildausschnitt beim Korrigieren und neue Erkennung)
     if (settings.keepImages === false) delete page.image;
     page.headings = headings;
     delete page.error;
+    delete page.ocrRetries;
   }
-  await db.savePage(page);
+  if (!await db.savePage(page, { ifStatus: 'processing', ifRevision: page.revision || 0 })) return;
   await db.touchBook(page.bookId);
   // Gleiche Seitenzahl schon vorhanden? (z. B. versehentlich zweimal fotografiert)
   let duplicateOf = null;
   if (!error && page.label) {
-    const other = (await db.listPages(page.bookId)).find((p) => p.id !== page.id && p.label === page.label);
+    const other = (await db.listPages(page.bookId, { metadataOnly: true })).find((p) => p.id !== page.id && p.label === page.label);
     if (other) duplicateOf = other.id;
   }
   emit({ type: 'done', pageId: page.id, bookId: page.bookId, status: page.status, duplicateOf, label: page.label });
 }
 
-async function workerLoop(w) {
+async function workerLoop(pool, index) {
+  let w = pool[index];
   for (;;) {
+    if (paused) return;
     if (tasks.length < WORKERS) await feed();
     const task = tasks.shift();
     if (!task) return;
     const job = jobs.get(task.pageId);
-    if (!job || job.failed) continue;
+    if (!job || job !== task.job || job.failed) continue;
+    let img = job.canvas;
     try {
       // Bereich selbst ausschneiden (die rectangle-Option von Tesseract.js liefert falsche Ergebnisse)
-      let img = job.canvas;
       if (task.rect) {
         const { left, top, width, height } = task.rect;
         // Maßstab: alle Bereiche auf eine einheitliche Zeilenhöhe bringen
@@ -292,8 +372,18 @@ async function workerLoop(w) {
         ctx.fillRect(0, 0, img.width, img.height);
         ctx.drawImage(job.canvas, left, top, width, height, pad, pad, W, H);
       }
-      const { data } = await w.recognize(img, {}, { blocks: true, text: false });
-      if (img !== job.canvas) { img.width = 0; img.height = 0; }
+      const quality = pageQuality(job.page);
+      const mode = task.rect && quality !== 'fast' ? '6' : '3';
+      const opts = { blocks: true, text: false };
+      let { data } = await recognize(w, img, { tessedit_pageseg_mode: mode }, opts);
+      if (job.failed) continue;
+      const first = recognitionScore(data);
+      if (quality !== 'fast' && (first.words < 3 || first.conf < (quality === 'quality' ? 87 : 65))) {
+        const attempt = await recognize(w, img, { tessedit_pageseg_mode: mode === '3' ? '6' : '3' }, opts);
+        const second = recognitionScore(attempt);
+        if (second.words >= first.words * 0.9 && second.score > first.score + 3) data = attempt;
+      }
+      if (job.failed) continue;
       const r = task.rect || { left: 0, top: 0, width: job.canvas.width, height: job.canvas.height };
       const map = { left: r.left, top: r.top, width: r.width, k: task.rect ? task.rect.scale || 1 : 1, pad: task.rect ? 24 : 0 };
       const paras = blocksToOcr(data.blocks, map).paras;
@@ -303,38 +393,70 @@ async function workerLoop(w) {
       emit({ type: 'progress', pageId: task.pageId, progress: 1 - job.remaining / job.total });
       if (job.remaining === 0) await finish(job, null, w);
     } catch (e) {
-      job.failed = true;
-      await finish(job, e);
+      if (!job.failed) {
+        job.failed = true;
+        await finish(job, e);
+      }
+      if (e instanceof RecognitionTimeout) {
+        await within(w.terminate(), 2000, 'OCR-Worker konnte nicht beendet werden.').catch(() => {});
+        w = pool[index] = await within(createWorker(), 20000, 'OCR-Worker konnte nicht neu gestartet werden.');
+      }
+    } finally {
+      if (img && img !== job.canvas) { img.width = 0; img.height = 0; }
     }
   }
 }
+
+function recognitionScore(data) {
+  let words = 0, conf = 0;
+  for (const b of data.blocks || []) for (const p of b.paragraphs || [])
+    for (const l of p.lines || []) for (const w of l.words || []) {
+      if (!/\p{L}|\d/u.test(w.text)) continue;
+      words++;
+      conf += Number(w.confidence) || 0;
+    }
+  const average = words ? conf / words : 0;
+  return { words, conf: average, score: average + Math.min(words, 20) };
+}
+
+const pageQuality = (page) => page.ocrQuality || JSON.parse(localStorage.getItem('settings') || '{}').ocrQuality || 'balanced';
 
 // Beim Start: unterbrochene Seiten wieder einreihen
 export async function resume() {
   for (const p of await db.pagesByStatus('processing')) {
     p.status = 'queued';
-    await db.savePage(p);
+    await db.savePage(p, { ifStatus: 'processing', ifRevision: p.revision || 0 });
   }
-  if ((await db.pagesByStatus('queued')).length) kick(); else warmUp();
+  if ((await db.pagesByStatus('queued', { metadataOnly: true })).length) await kick();
 }
 
 export async function kick() {
-  if (running) return;
+  if (running || paused || document.hidden) return;
   running = true;
   markBusy(true);
   let failed = false;
   try {
-    const pool = await getPool();
-    await Promise.all(pool.map(workerLoop));
+    if (!tasks.length && !(await db.pagesByStatus('queued', { metadataOnly: true })).length) return;
+    if (paused) return;
+    const pool = await within(getPool(), 25000, 'Die Texterkennung konnte nicht gestartet werden.');
+    const result = await Promise.allSettled(pool.map((_, i) => workerLoop(pool, i)));
+    const failure = result.find((r) => r.status === 'rejected');
+    if (failure) throw failure.reason;
   } catch (e) {
     console.error(e);
     logError('ocr-start', e);
     failed = true;
+    const failedPool = poolPromise;
+    poolPromise = null;
+    failedPool?.then((ws) => ws.forEach((w) => w.terminate().catch(() => {}))).catch(() => {});
+    tasks.length = 0;
+    for (const job of jobs.values()) if (job.canvas) { job.canvas.width = 0; job.canvas.height = 0; }
+    jobs.clear();
     // Engine konnte nicht starten: wartende Seiten als Fehler markieren
-    for (const p of await db.pagesByStatus('processing')) {
-      jobs.delete(p.id);
+    for (const p of [...await db.pagesByStatus('processing'), ...await db.pagesByStatus('queued')]) {
+      const previous = p.status;
       p.status = 'error'; p.error = String(e && e.message || e);
-      await db.savePage(p);
+      if (!await db.savePage(p, { ifStatus: previous, ifRevision: p.revision || 0 })) continue;
       emit({ type: 'done', pageId: p.id, bookId: p.bookId, status: p.status });
     }
   } finally {
@@ -342,7 +464,7 @@ export async function kick() {
     markBusy(false);
     emit({ type: 'idle' });
     // Falls während des Abschlusses neue Seiten dazukamen
-    if (!failed && (await db.pagesByStatus('queued')).length) kick();
+    if (!failed && !paused && !document.hidden && (tasks.length || (await db.pagesByStatus('queued', { metadataOnly: true })).length)) queueMicrotask(() => kick().catch((e) => logError('ocr', e)));
   }
 }
 

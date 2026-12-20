@@ -1,6 +1,6 @@
 // Service Worker: macht die App offline nutzbar.
 // Bei jeder Änderung an der App VERSION erhöhen, damit das iPhone die neue Version lädt.
-const VERSION = 'v1.11.0';
+const VERSION = 'v1.12.0';
 const CACHE = `werkzeugkasten-${VERSION}`;
 const FILES = [
   './',
@@ -8,6 +8,10 @@ const FILES = [
   'manifest.webmanifest',
   'css/app.css',
   'js/app.js',
+  'js/scan.js',
+  'js/scan-client.js',
+  'js/scan-worker.js',
+  'js/backup.js',
   'js/db.js',
   'js/image.js',
   'js/modernize.js',
@@ -30,7 +34,13 @@ const FILES = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((url) => new Request(url, { cache: 'reload' })))).then(() => {
+    if (!self.registration.active) return self.skipWaiting();
+  }));
+});
+
+self.addEventListener('message', (e) => {
+  if (e.data?.type === 'activate-update') e.waitUntil(self.skipWaiting());
 });
 
 self.addEventListener('activate', (e) => {
@@ -45,9 +55,10 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
   e.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((hit) => {
+    caches.open(CACHE).then(async (cache) => {
+      const hit = await cache.match(req, { ignoreSearch: true });
       if (hit) return hit;
-      if (req.mode === 'navigate') return caches.match('index.html').then((r) => r || fetch(req));
+      if (req.mode === 'navigate') return cache.match('index.html').then((r) => r || fetch(req));
       return fetch(req);
     }),
   );
