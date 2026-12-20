@@ -13,34 +13,53 @@ const CRC = (() => {
   }
   return t;
 })();
-export function crc32(data) {
-  let c = 0xffffffff;
+function updateCRC(data, initial) {
+  let c = initial;
   for (let i = 0; i < data.length; i++) c = CRC[(c ^ data[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  return c;
 }
 
-function zip(files) {
+export function crc32(data) {
+  return (updateCRC(data, 0xffffffff) ^ 0xffffffff) >>> 0;
+}
+
+export async function blobCRC(blob) {
+  const reader = blob.stream().getReader();
+  let c = 0xffffffff;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return (c ^ 0xffffffff) >>> 0;
+      c = updateCRC(value, c);
+    }
+  } finally { reader.releaseLock(); }
+}
+
+export function zip(files, type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+  if (files.length >= 65535) throw new Error('Zu viele Dateien für ein ZIP-Archiv.');
   const parts = [], central = [];
   let offset = 0;
-  for (const { name, data } of files) {
-    const nb = enc.encode(name), crc = crc32(data);
+  for (const { name, data, checksum } of files) {
+    const nb = enc.encode(name), crc = checksum ?? crc32(data);
+    const length = data instanceof Blob ? data.size : data.length;
+    if (offset + 250 + nb.length + length > 0x7fffffff) throw new Error('Das ZIP-Archiv ist zu groß.');
     const h = new DataView(new ArrayBuffer(30));
     h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);
-    h.setUint16(8, 0, true); h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true);
+    h.setUint16(8, 0, true); h.setUint32(14, crc, true); h.setUint32(18, length, true); h.setUint32(22, length, true);
     h.setUint16(26, nb.length, true);
     parts.push(new Uint8Array(h.buffer), nb, data);
     const c = new DataView(new ArrayBuffer(46));
     c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
-    c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true);
+    c.setUint32(16, crc, true); c.setUint32(20, length, true); c.setUint32(24, length, true);
     c.setUint16(28, nb.length, true); c.setUint32(42, offset, true);
     central.push(new Uint8Array(c.buffer), nb);
-    offset += 30 + nb.length + data.length;
+    offset += 30 + nb.length + length;
   }
   const size = central.reduce((s, p) => s + p.length, 0);
   const e = new DataView(new ArrayBuffer(22));
   e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
   e.setUint32(12, size, true); e.setUint32(16, offset, true);
-  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type });
 }
 
 // ---------- Word-Inhalt ----------

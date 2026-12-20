@@ -65,3 +65,18 @@ Dann http://localhost:8000 öffnen.
 
 `samples/selbsttest.png`: Anfang von Grimms „Froschkönig“ (gemeinfrei), gesetzt in der Fraktur-Schrift
 UnifrakturMaguntia (© Peter Wiegel, j. 'mach' wust; SIL Open Font License 1.1).
+
+## Version 1.12.0
+
+- Die Serienkamera bereitet Fotos in einem Worker auf. Die App speichert je eine Aufnahme als wiederaufnehmbaren Zwischenstand, bevor sie daraus Seiten erstellt. Unter **Offene Aufnahmen** im Buch lassen sich unterbrochene Aufnahmen erneut zuschneiden.
+- Der grüne Rahmen setzt erkennbare, über mehrere Videobilder stabile Papierkanten voraus. Bei Schatten, abgeschnittenen Ecken oder schwierigen Doppelseiten lässt sich der Zuschnitt von Hand übernehmen.
+- Der Seiteneditor hat einen eigenen Scrollbereich. Die Wortkorrektur hält Eingabefeld und Aktionen getrennt vom scrollbaren Bild- und Textkontext.
+- Eine **Komplettsicherung** im ZIP-Format enthält Bücher, bearbeitete Texte, Korrekturen, Einstellungen, gespeicherte Bilder und offene Rohaufnahmen. Die entpackte Sicherung enthält HTML- und TXT-Lesefassungen. Alte Werkzeugkasten-JSON-Sicherungen lassen sich weiterhin einlesen. Über das Buchmenü sind DOCX, TXT, HTML und der Druckdialog zum Sichern als PDF verfügbar.
+- Der OCR-Modus **Schnell** nutzt einen Durchlauf. **Ausgewogen** wiederholt auffällige Bereiche mit einer anderen Textsegmentierung. **Qualität** probiert Wiederholungen häufiger und nutzt eine lokale Bildschwelle. Die Qualitätsmodi verwenden standardmäßig dasselbe Offline-Modell. Das Buchprofil **Fließtext** schaltet die automatische Spaltentrennung aus.
+- Einstellungen können die Aufnahmedatei zusätzlich zum aufbereiteten Seitenbild aufbewahren. Alte Seiten bekommen durch das Update keine bisher fehlenden Originalfotos.
+
+### Installation und Prüfung
+
+Die statischen Dateien auf demselben Pfad und unter derselben Adresse wie die bestehende App veröffentlichen, wenn die lokale Datenbank weiterverwendet werden soll. Vor der ersten Nutzung der Version wichtige Bücher sichern. Wenn von einer älteren App-Version aus kein Aktualisierungshinweis erscheint, alle geöffneten Instanzen schließen und bei bestehender Internetverbindung erneut starten.
+
+Auf dem iPhone prüfen: Kamera mindestens über mehrere Serien mit mehr als fünf Bildern, Doppelseite mit Buchfalz, „Fertig“ während der Verarbeitung, Wiederaufnahme offener Aufnahmen, Enter im Seiteneditor, Wortdialog mit sichtbarer Tastatur sowie ZIP-Export und -Import über die Dateien-App. Die App bleibt nach dem vollständigen ersten Download offline nutzbar.

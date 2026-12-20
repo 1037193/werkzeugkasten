@@ -1,6 +1,10 @@
 import { crc32 } from './docx.js';
 // Bildverarbeitung: Foto laden, Seitenecken finden, entzerren, für die Texterkennung aufbereiten.
 
+export function newCanvas() {
+  return typeof document === 'undefined' ? new OffscreenCanvas(1, 1) : document.createElement('canvas');
+}
+
 const MAX_SOURCE = 3200; // längste Kante des Arbeitsbilds (Speichergrenzen von iOS)
 
 export async function loadImage(file) {
@@ -25,7 +29,7 @@ export async function loadImage(file) {
 }
 
 export function rotateCanvas(src, clockwise = true) {
-  const c = document.createElement('canvas');
+  const c = newCanvas();
   c.width = src.height;
   c.height = src.width;
   const ctx = c.getContext('2d');
@@ -55,7 +59,7 @@ export function detectCorners(canvas) {
     const scale = S / Math.max(canvas.width, canvas.height);
     const w = Math.max(16, Math.round(canvas.width * scale));
     const h = Math.max(16, Math.round(canvas.height * scale));
-    const small = document.createElement('canvas');
+    const small = newCanvas();
     small.width = w; small.height = h;
     small.getContext('2d').drawImage(canvas, 0, 0, w, h);
     // Schrift ausblenden (Maximum-Filter), damit nur Papier und Ränder übrig bleiben
@@ -235,6 +239,7 @@ export function warpPage(canvas, corners, { minW = 1800, maxW = 2600 } = {}) {
   H = Math.round(H * s);
 
   const Hm = homography([[0, 0], [W, 0], [W, H], [0, H]], pts);
+  if (!Number.isFinite(W + H) || W < 2 || H < 2 || W * H > 12_000_000) throw new Error('Der Zuschnitt ist zu schmal oder zu stark verzerrt.');
   const src = toGray(canvas);
   const out = new Uint8ClampedArray(W * H);
   for (let y = 0; y < H; y++) {
@@ -341,7 +346,7 @@ export function otsu(g) {
 }
 
 export function grayToCanvas({ gray, width, height }) {
-  const c = document.createElement('canvas');
+  const c = newCanvas();
   c.width = width; c.height = height;
   const ctx = c.getContext('2d');
   const id = ctx.createImageData(width, height);
@@ -354,7 +359,8 @@ export function grayToCanvas({ gray, width, height }) {
 }
 
 export function canvasToBlob(canvas, type = 'image/png', quality) {
-  return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  if (typeof canvas.convertToBlob === 'function') return canvas.convertToBlob({ type, quality });
+  return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Bild konnte nicht kodiert werden.')), type, quality));
 }
 
 export function releaseCanvas(c) {
@@ -579,8 +585,16 @@ export function linePitch({ gray, width: w }, r) {
 // Spalten/Streifen und je Bereich ein Maßstab für eine einheitliche Zeilenhöhe.
 export const TARGET_PITCH = 40;
 
-export function preparePage(warped, nStrips, { dewarp = null } = {}) {
-  const bin = preprocess(warped);
+export function preparePage(warped, nStrips, { dewarp = null, adaptive = false, profile = 'auto' } = {}) {
+  const bin = preprocess(warped, { binarize: !adaptive });
+  if (adaptive) {
+    const local = boxBlur(bin.gray, bin.width, bin.height, Math.max(12, Math.round(bin.width / 80)));
+    const global = otsu(bin.gray);
+    for (let i = 0; i < bin.gray.length; i++) {
+      const threshold = Math.min(205, Math.max(global - 12, local[i] - 25));
+      bin.gray[i] = bin.gray[i] < threshold ? 0 : 255;
+    }
+  }
   let curved = 0;
   if (dewarp) {
     try {
@@ -597,7 +611,7 @@ export function preparePage(warped, nStrips, { dewarp = null } = {}) {
       console.warn('Entkrümmung übersprungen', e);
     }
   }
-  const regions = detectRegions(bin) || splitStrips(bin, nStrips) || [{ left: 0, top: 0, width: bin.width, height: bin.height }];
+  const regions = (profile === 'prose' ? null : detectRegions(bin)) || splitStrips(bin, nStrips) || [{ left: 0, top: 0, width: bin.width, height: bin.height }];
   for (const r of regions) {
     const lp = linePitch(bin, r);
     r.scale = lp ? Math.round(Math.min(1.5, Math.max(0.4, TARGET_PITCH / lp)) * 1000) / 1000 : 1;
@@ -612,7 +626,7 @@ export function findGutter(canvas) {
   const S = 400;
   const scale = S / Math.max(canvas.width, canvas.height);
   const w = Math.max(16, Math.round(canvas.width * scale)), h = Math.max(16, Math.round(canvas.height * scale));
-  const small = document.createElement('canvas');
+  const small = newCanvas();
   small.width = w; small.height = h;
   small.getContext('2d').drawImage(canvas, 0, 0, w, h);
   const g = maxFilter(toGray(small), w, h, 2); // Schrift ausblenden
@@ -644,7 +658,7 @@ export function detectSpread(canvas) {
   const ov = Math.round(W * 0.03);
   const halves = [[0, Math.min(W, Math.round(gx * W) + ov)], [Math.max(0, Math.round(gx * W) - ov), W]];
   return halves.map(([a, b]) => {
-    const c = document.createElement('canvas');
+    const c = newCanvas();
     c.width = b - a; c.height = H;
     c.getContext('2d').drawImage(canvas, a, 0, b - a, H, 0, 0, b - a, H);
     const q = detectCorners(c);
@@ -686,7 +700,7 @@ export async function encodeBinaryPng({ gray, width, height }) {
 // Vorhandenes Seitenbild nachträglich verkleinern (null, wenn es nichts bringt)
 export async function shrinkImage(blob) {
   const bmp = await createImageBitmap(blob);
-  const c = document.createElement('canvas');
+  const c = newCanvas();
   c.width = bmp.width; c.height = bmp.height;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bmp, 0, 0);

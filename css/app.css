@@ -292,3 +292,29 @@ mark.fixed { background: var(--fix-mark); }
 .dialog-wrap, .sheet-wrap { overscroll-behavior: contain; }
 .log-text { white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, Menlo, monospace; background: var(--card); padding: 14px; border-radius: var(--radius); }
 .backup-note .btn-row { margin: 10px 0 0; }
+
+.cam video { object-fit: contain; }
+.shutter:disabled { opacity: .48; }
+.page-view.editing { padding-bottom: max(24px, env(safe-area-inset-bottom)); }
+.page-view.editing .editor {
+  display: block;
+  height: max(7rem, calc(var(--vv-h, 100dvh) - 9.5rem));
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: max(16px, var(--text-size));
+}
+.page-view.editing.split .editor { height: max(6rem, calc(var(--vv-h, 100dvh) - 14rem)); }
+.page-view.editing .pane-scroll { height: clamp(52px, calc(var(--vv-h, 100dvh) * .22), 190px); }
+.dialog-compact { display: flex; flex-direction: column; overflow: hidden; }
+.dialog-compact .dialog-context { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.dialog-compact .dialog-input, .dialog-compact .dialog-buttons { flex-shrink: 0; }
+.dialog-compact .dialog-buttons { flex-direction: row; flex-wrap: wrap; }
+.dialog-compact .dialog-buttons .btn { min-width: max-content; }
+.print-book { display: none; }
+@media print {
+  body > :not(.print-book) { display: none !important; }
+  .print-book { display: block; color: black; background: white; font: 12pt/1.45 Georgia, serif; }
+  .print-book h2, .print-book h3 { break-after: avoid; }
+  .print-book p { white-space: pre-wrap; widows: 3; orphans: 3; }
+}
